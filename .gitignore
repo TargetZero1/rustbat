@@ -1,0 +1,12 @@
+/target/
+/release/
+/apps/desktop/ui/node_modules/
+/apps/desktop/ui/dist/
+/apps/desktop/src-tauri/gen/
+/apps/desktop/src-tauri/target/
+*.db
+*.db-wal
+*.db-shm
+*.log
+.DS_Store
+Thumbs.db

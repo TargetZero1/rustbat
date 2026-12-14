@@ -1,0 +1,30 @@
+[package]
+name = "rustbat-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "rustbat_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+net-win32.workspace = true
+parking_lot.workspace = true
+proxy-ca.workspace = true
+proxy-core.workspace = true
+proxy-decode.workspace = true
+proxy-model.workspace = true
+proxy-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2.13", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2.9"
+tauri-plugin-single-instance = "2.5"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
