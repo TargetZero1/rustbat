@@ -13,11 +13,13 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use parking_lot::{Mutex, RwLock};
 use proxy_ca::CertificateAuthority;
-use proxy_decode::{decode_body_for_display, detect_protocol, parse_llm_turn};
+use proxy_decode::{
+    decode_body_for_display, detect_protocol, extract_graphql_op_label, parse_llm_turn,
+};
 use proxy_model::{
     BreakpointPhase, BreakpointResolution, FlowDetail, FlowState, FlowSummary, FrameDirection,
-    HeaderEntry, ProcessInfo, Protocol, ProxyEvent, RedactionConfig, RuleSet, StreamFrame,
-    TimingBreakdown,
+    HeaderEntry, ProcessInfo, Protocol, ProxyEvent, RedactionConfig, RewriteTarget, RuleSet,
+    StreamFrame, TimingBreakdown,
 };
 use proxy_store::{DEFAULT_PREVIEW_LIMIT, FlowStore};
 use sha2::{Digest, Sha256};
@@ -324,10 +326,14 @@ impl ProxyEngine {
             req_bytes: 0,
             res_bytes: 0,
             duration_ms: None,
+            dns_ms: None,
+            tcp_ms: None,
+            tls_ms: None,
             ttfb_ms: None,
             content_type: Some("TLS Passthrough".into()),
             process: proc_info,
             llm: None,
+            graphql_op: None,
             error: None,
             tls_pinning_suspected: false,
             mocked: false,
@@ -475,10 +481,14 @@ impl ProxyEngine {
             req_bytes: 0,
             res_bytes: 0,
             duration_ms: Some(0.0),
+            dns_ms: None,
+            tcp_ms: None,
+            tls_ms: None,
             ttfb_ms: None,
             content_type: None,
             process: proc_info,
             llm: None,
+            graphql_op: None,
             error: Some(format!("TLS handshake rejected by client: {err}")),
             tls_pinning_suspected: pinning_suspected,
             mocked: false,
@@ -581,6 +591,7 @@ impl ProxyEngine {
             &[],
             req_text.as_deref(),
         );
+        let graphql_op = extract_graphql_op_label(&eff_path, req_text.as_deref());
 
         let mut summary = FlowSummary {
             id: id.clone(),
@@ -598,10 +609,14 @@ impl ProxyEngine {
             req_bytes: req_bytes.len() as u64,
             res_bytes: 0,
             duration_ms: None,
+            dns_ms: None,
+            tcp_ms: None,
+            tls_ms: None,
             ttfb_ms: None,
             content_type: req_ct.clone(),
             process: proc_info,
             llm: None,
+            graphql_op,
             error: None,
             tls_pinning_suspected: false,
             mocked: false,
@@ -610,6 +625,68 @@ impl ProxyEngine {
         let _ = self.events.send(ProxyEvent::FlowStarted {
             summary: summary.clone(),
         });
+
+        // Apply Request Header Rewrite rules
+        self.apply_header_rewrites(&url, RewriteTarget::RequestHeader, &mut req_headers);
+
+        // Apply Network Conditioning / Throttling + Chaos 503 injection
+        let throttle = self.rules.read().throttle.clone();
+        if throttle.latency_ms > 0 {
+            let jitter = if throttle.jitter_ms > 0 {
+                (seq.wrapping_mul(2654435761) % (throttle.jitter_ms * 2))
+                    .saturating_sub(throttle.jitter_ms)
+            } else {
+                0
+            };
+            tokio::time::sleep(Duration::from_millis(throttle.latency_ms + jitter)).await;
+        }
+        if throttle.chaos_503_pct > 0 && ((seq % 100) as u8) < throttle.chaos_503_pct {
+            let total_ms = round2(t0.elapsed().as_secs_f64() * 1000.0);
+            let chaos_body = Bytes::from(
+                r#"{"error":"service_unavailable","injected_by":"rustbat_chaos_503"}"#,
+            );
+            summary.status = Some(503);
+            summary.state = FlowState::Completed;
+            summary.mocked = true;
+            summary.res_bytes = chaos_body.len() as u64;
+            summary.duration_ms = Some(total_ms);
+            summary.ttfb_ms = Some(total_ms);
+            let res_headers = vec![
+                HeaderEntry::new("content-type", "application/json"),
+                HeaderEntry::new("x-rustbat-chaos", "503"),
+            ];
+            let detail = FlowDetail {
+                summary: summary.clone(),
+                http_version,
+                timing: TimingBreakdown {
+                    started_at_ms,
+                    ttfb_ms: Some(total_ms),
+                    total_ms: Some(total_ms),
+                    ..Default::default()
+                },
+                req_headers,
+                res_headers: res_headers.clone(),
+                req_body_text: req_text,
+                req_body_b64: req_b64,
+                req_body_size: req_bytes.len() as u64,
+                req_body_truncated: req_trunc,
+                res_body_text: Some(String::from_utf8_lossy(&chaos_body).into_owned()),
+                res_body_b64: None,
+                res_body_size: chaos_body.len() as u64,
+                res_body_truncated: false,
+                req_sha256: Some(sha256_hex(&req_bytes)),
+                res_sha256: Some(sha256_hex(&chaos_body)),
+                stream_frames_count: 0,
+                grpc_status: None,
+                grpc_message: None,
+                notes: Some("Injected HTTP 503 via Rustbat Chaos profile".into()),
+            };
+            let _ = self
+                .store
+                .upsert_flow(&detail, Some(&req_bytes), Some(&chaos_body));
+            let _ = self.events.send(ProxyEvent::FlowCompleted { summary });
+            return build_response(503, &res_headers, full_body(chaos_body));
+        }
 
         // 1) Request-phase Breakpoint
         if self.matches_breakpoint(&eff_host, &eff_path, &method, BreakpointPhase::Request) {
@@ -794,6 +871,7 @@ impl ProxyEngine {
         let (res_parts, res_incoming) = upstream_res.into_parts();
         let mut status_code = res_parts.status.as_u16();
         let mut res_headers = extract_headers(&res_parts.headers);
+        self.apply_header_rewrites(&url, RewriteTarget::ResponseHeader, &mut res_headers);
         let res_ct = find_header(&res_headers, "content-type").map(str::to_string);
         let res_enc = find_header(&res_headers, "content-encoding").map(str::to_string);
 
@@ -807,6 +885,9 @@ impl ProxyEngine {
         );
         summary.status = Some(status_code);
         summary.protocol = proto;
+        summary.dns_ms = Some(round2(timings.dns_ms));
+        summary.tcp_ms = Some(round2(timings.tcp_ms));
+        summary.tls_ms = timings.tls_ms.map(round2);
         summary.ttfb_ms = Some(round2(timings.ttfb_ms));
         summary.content_type = res_ct.clone();
 
@@ -836,6 +917,7 @@ impl ProxyEngine {
                 let mut ttft_ms: Option<f64> = None;
                 let mut grpc_status = None;
                 let mut grpc_message = None;
+                let mut last_emit = Instant::now();
 
                 while let Some(msg) = rx.recv().await {
                     match msg {
@@ -864,6 +946,14 @@ impl ProxyEngine {
                                 flow_id: flow_id.clone(),
                                 frame,
                             });
+                            if last_emit.elapsed() >= Duration::from_millis(250) {
+                                last_emit = Instant::now();
+                                summary.res_bytes = total_bytes;
+                                summary.duration_ms = Some(round2(t0.elapsed().as_secs_f64() * 1000.0));
+                                let _ = eng.events.send(ProxyEvent::FlowUpdated {
+                                    summary: summary.clone(),
+                                });
+                            }
                         }
                         TapMessage::Trailers(tmap) => {
                             if let Some(s) = tmap
@@ -909,7 +999,7 @@ impl ProxyEngine {
                     http_version: negotiated_ver.into(),
                     timing: TimingBreakdown {
                         started_at_ms,
-                        dns_ms: None,
+                        dns_ms: Some(round2(timings.dns_ms)),
                         tcp_ms: Some(round2(timings.tcp_ms)),
                         tls_ms: timings.tls_ms.map(round2),
                         ttfb_ms: Some(round2(timings.ttfb_ms)),
@@ -970,6 +1060,19 @@ impl ProxyEngine {
             }
         }
         let mut res_bytes = Bytes::from(res_bytes);
+        if let Some(kbps) = throttle.bandwidth_kbps
+            && kbps > 0
+            && !res_bytes.is_empty()
+        {
+            let delay_ms = ((res_bytes.len() as u64) * 8 / kbps).min(15_000);
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+        }
+        if let Some(rewritten) = self.apply_body_rewrites(&url, &res_bytes, res_enc.as_deref()) {
+            res_bytes = Bytes::from(rewritten);
+            res_headers.retain(|h| !h.name.eq_ignore_ascii_case("content-encoding"));
+        }
 
         let (mut res_text, mut res_b64, mut res_trunc) = decode_body_for_display(
             &res_bytes,
@@ -1080,7 +1183,7 @@ impl ProxyEngine {
             http_version: negotiated_ver.into(),
             timing: TimingBreakdown {
                 started_at_ms,
-                dns_ms: None,
+                dns_ms: Some(round2(timings.dns_ms)),
                 tcp_ms: Some(round2(timings.tcp_ms)),
                 tls_ms: timings.tls_ms.map(round2),
                 ttfb_ms: Some(round2(timings.ttfb_ms)),
@@ -1151,10 +1254,14 @@ impl ProxyEngine {
             req_bytes: 0,
             res_bytes: 0,
             duration_ms: None,
+            dns_ms: None,
+            tcp_ms: None,
+            tls_ms: None,
             ttfb_ms: None,
             content_type: Some("websocket".into()),
             process: proc_info,
             llm: None,
+            graphql_op: None,
             error: None,
             tls_pinning_suspected: false,
             mocked: false,
@@ -1287,6 +1394,54 @@ impl ProxyEngine {
 
         let method = overrides.method.unwrap_or(orig.summary.method);
         let target_url = overrides.url.unwrap_or(orig.summary.url);
+        let mut headers = orig.req_headers;
+        for ov in overrides.set_headers {
+            headers.retain(|h| !h.name.eq_ignore_ascii_case(&ov.name));
+            headers.push(ov);
+        }
+        let body_bytes = match overrides.body_override {
+            Some(s) => Bytes::from(s),
+            None => Bytes::from(raw_req_body),
+        };
+        self.execute_direct_request(
+            method,
+            target_url,
+            headers,
+            body_bytes,
+            true,
+            Some(format!("Replayed from {flow_id}")),
+        )
+        .await
+    }
+
+    /// Execute a brand-new HTTP/GraphQL/LLM request crafted directly in the Composer.
+    pub async fn send_custom_request(
+        &self,
+        method: String,
+        target_url: String,
+        headers: Vec<HeaderEntry>,
+        body: String,
+    ) -> Result<FlowSummary, ProxyError> {
+        self.execute_direct_request(
+            method,
+            target_url,
+            headers,
+            Bytes::from(body),
+            false,
+            Some("Sent from Rustbat Composer".into()),
+        )
+        .await
+    }
+
+    async fn execute_direct_request(
+        &self,
+        method: String,
+        target_url: String,
+        headers: Vec<HeaderEntry>,
+        body_bytes: Bytes,
+        replayed: bool,
+        notes: Option<String>,
+    ) -> Result<FlowSummary, ProxyError> {
         let parsed = url::Url::parse(&target_url)
             .map_err(|e| ProxyError::Replay(format!("invalid URL: {e}")))?;
         let scheme = parsed.scheme().to_string();
@@ -1300,16 +1455,6 @@ impl ProxyEngine {
         let path_and_query = match parsed.query() {
             Some(q) => format!("{}?{q}", parsed.path()),
             None => parsed.path().to_string(),
-        };
-
-        let mut headers = orig.req_headers;
-        for ov in overrides.set_headers {
-            headers.retain(|h| !h.name.eq_ignore_ascii_case(&ov.name));
-            headers.push(ov);
-        }
-        let body_bytes = match overrides.body_override {
-            Some(s) => Bytes::from(s),
-            None => Bytes::from(raw_req_body),
         };
 
         let req = build_upstream_request(&method, &host, port, &path_and_query, &headers, body_bytes.clone())
@@ -1348,6 +1493,7 @@ impl ProxyEngine {
         let proto = detect_protocol(&host, &path_and_query, ver, &headers, &res_headers, req_text.as_deref());
         let llm = parse_llm_turn(&host, &path_and_query, req_text.as_deref(), res_text.as_deref(), None, Some(total_ms))
             .map(|t| t.summary);
+        let graphql_op = extract_graphql_op_label(&path_and_query, req_text.as_deref());
 
         let new_id = FlowDetail::new_id();
         let summary = FlowSummary {
@@ -1366,21 +1512,29 @@ impl ProxyEngine {
             req_bytes: body_bytes.len() as u64,
             res_bytes: res_bytes.len() as u64,
             duration_ms: Some(total_ms),
+            dns_ms: Some(round2(timings.dns_ms)),
+            tcp_ms: Some(round2(timings.tcp_ms)),
+            tls_ms: timings.tls_ms.map(round2),
             ttfb_ms: Some(round2(timings.ttfb_ms)),
             content_type: res_ct,
-            process: None,
+            process: Some(ProcessInfo {
+                pid: std::process::id(),
+                name: "rustbat".into(),
+                exe_path: None,
+            }),
             llm,
+            graphql_op,
             error: None,
             tls_pinning_suspected: false,
             mocked: false,
-            replayed: true,
+            replayed,
         };
         let detail = FlowDetail {
             summary: summary.clone(),
             http_version: ver.into(),
             timing: TimingBreakdown {
                 started_at_ms,
-                dns_ms: None,
+                dns_ms: Some(round2(timings.dns_ms)),
                 tcp_ms: Some(round2(timings.tcp_ms)),
                 tls_ms: timings.tls_ms.map(round2),
                 ttfb_ms: Some(round2(timings.ttfb_ms)),
@@ -1402,7 +1556,7 @@ impl ProxyEngine {
             stream_frames_count: 0,
             grpc_status: None,
             grpc_message: None,
-            notes: Some(format!("Replayed from {flow_id}")),
+            notes,
         };
         self.store
             .upsert_flow(&detail, Some(&body_bytes), Some(&res_bytes))?;
@@ -1410,6 +1564,39 @@ impl ProxyEngine {
             summary: summary.clone(),
         });
         Ok(summary)
+    }
+
+    fn apply_header_rewrites(&self, url: &str, target: RewriteTarget, headers: &mut Vec<HeaderEntry>) {
+        let rules = self.rules.read();
+        for r in rules.rewrites.iter().filter(|r| r.target == target && r.matches(url)) {
+            headers.retain(|h| !h.name.eq_ignore_ascii_case(&r.key_or_pattern));
+            if let Some(val) = &r.value {
+                headers.push(HeaderEntry::new(r.key_or_pattern.clone(), val.clone()));
+            }
+        }
+    }
+
+    fn apply_body_rewrites(&self, url: &str, raw: &[u8], encoding: Option<&str>) -> Option<Vec<u8>> {
+        let rules = self.rules.read();
+        let matching: Vec<_> = rules
+            .rewrites
+            .iter()
+            .filter(|r| r.target == RewriteTarget::ResponseBody && r.matches(url))
+            .collect();
+        if matching.is_empty() {
+            return None;
+        }
+        let decoded = proxy_decode::decompress_body(raw, encoding).unwrap_or_else(|_| raw.to_vec());
+        let mut text = String::from_utf8(decoded).ok()?;
+        let mut changed = false;
+        for r in matching {
+            let replacement = r.value.as_deref().unwrap_or("");
+            if text.contains(&r.key_or_pattern) {
+                text = text.replace(&r.key_or_pattern, replacement);
+                changed = true;
+            }
+        }
+        changed.then(|| text.into_bytes())
     }
 
     fn apply_map_remote(

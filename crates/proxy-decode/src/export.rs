@@ -178,3 +178,193 @@ fn chrono_iso(ms: i64) -> String {
     let nanos = ((ms % 1000).unsigned_abs() as u32) * 1_000_000;
     format!("{secs}.{nanos:09}Z")
 }
+
+pub type ImportedHarEntry = (FlowDetail, Vec<u8>, Vec<u8>);
+
+/// Parse a HAR 1.2 JSON document into `FlowDetail` entries for local inspection & diffing.
+pub fn import_har(raw_json: &str, start_seq: u64) -> Result<Vec<ImportedHarEntry>, String> {
+    let root: Value = serde_json::from_str(raw_json).map_err(|e| format!("invalid HAR JSON: {e}"))?;
+    let entries = root
+        .pointer("/log/entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "HAR missing log.entries array".to_string())?;
+
+    let mut out = Vec::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        let req = entry.get("request").unwrap_or(&Value::Null);
+        let res = entry.get("response").unwrap_or(&Value::Null);
+        let timings = entry.get("timings").unwrap_or(&Value::Null);
+
+        let method = req
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("GET")
+            .to_string();
+        let url_str = req
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("http://unknown/")
+            .to_string();
+        let (scheme, host, path) = split_url_simple(&url_str);
+        let http_version = req
+            .get("httpVersion")
+            .and_then(Value::as_str)
+            .unwrap_or("HTTP/1.1")
+            .to_string();
+        let status = res
+            .get("status")
+            .and_then(Value::as_u64)
+            .filter(|&s| s > 0)
+            .map(|s| s as u16);
+
+        let parse_hdrs = |v: Option<&Value>| -> Vec<proxy_model::HeaderEntry> {
+            v.and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|h| {
+                            Some(proxy_model::HeaderEntry::new(
+                                h.get("name")?.as_str()?,
+                                h.get("value")?.as_str().unwrap_or(""),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        let req_headers = parse_hdrs(req.get("headers"));
+        let res_headers = parse_hdrs(res.get("headers"));
+        let req_text = req
+            .pointer("/postData/text")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let res_text = res
+            .pointer("/content/text")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let content_type = res
+            .pointer("/content/mimeType")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let duration_ms = entry.get("time").and_then(Value::as_f64);
+        let opt_pos = |k: &str| timings.get(k).and_then(Value::as_f64).filter(|&v| v >= 0.0);
+        let dns_ms = opt_pos("dns");
+        let tcp_ms = opt_pos("connect");
+        let tls_ms = opt_pos("ssl");
+        let ttfb_ms = opt_pos("wait");
+
+        let req_raw = req_text.as_deref().unwrap_or("").as_bytes().to_vec();
+        let res_raw = res_text.as_deref().unwrap_or("").as_bytes().to_vec();
+        let protocol = crate::llm::detect_protocol(
+            &host,
+            &path,
+            &http_version,
+            &req_headers,
+            &res_headers,
+            req_text.as_deref(),
+        );
+        let llm = crate::llm::parse_llm_turn(
+            &host,
+            &path,
+            req_text.as_deref(),
+            res_text.as_deref(),
+            None,
+            duration_ms,
+        )
+        .map(|t| t.summary);
+        let graphql_op = crate::graphql::extract_graphql_op_label(&path, req_text.as_deref());
+
+        let started_at_ms = entry
+            .get("startedDateTime")
+            .and_then(Value::as_str)
+            .and_then(parse_iso_ms)
+            .unwrap_or(1_700_000_000_000 + (idx as i64) * 50);
+
+        let summary = proxy_model::FlowSummary {
+            id: FlowDetail::new_id(),
+            seq: start_seq + (idx as u64) + 1,
+            started_at_ms,
+            method,
+            scheme,
+            host,
+            path,
+            url: url_str,
+            status,
+            protocol,
+            state: proxy_model::FlowState::Completed,
+            paused_phase: None,
+            req_bytes: req_raw.len() as u64,
+            res_bytes: res_raw.len() as u64,
+            duration_ms,
+            dns_ms,
+            tcp_ms,
+            tls_ms,
+            ttfb_ms,
+            content_type,
+            process: Some(proxy_model::ProcessInfo {
+                pid: 0,
+                name: "HAR Import".into(),
+                exe_path: None,
+            }),
+            llm,
+            graphql_op,
+            error: None,
+            tls_pinning_suspected: false,
+            mocked: false,
+            replayed: false,
+        };
+        let detail = FlowDetail {
+            summary,
+            http_version,
+            timing: proxy_model::TimingBreakdown {
+                started_at_ms,
+                dns_ms,
+                tcp_ms,
+                tls_ms,
+                ttfb_ms,
+                ttft_ms: None,
+                total_ms: duration_ms,
+            },
+            req_headers,
+            res_headers,
+            req_body_size: req_raw.len() as u64,
+            req_body_text: req_text,
+            req_body_b64: None,
+            req_body_truncated: false,
+            res_body_size: res_raw.len() as u64,
+            res_body_text: res_text,
+            res_body_b64: None,
+            res_body_truncated: false,
+            req_sha256: None,
+            res_sha256: None,
+            stream_frames_count: 0,
+            grpc_status: None,
+            grpc_message: None,
+            notes: Some("Imported from HAR 1.2".into()),
+        };
+        out.push((detail, req_raw, res_raw));
+    }
+    Ok(out)
+}
+
+fn split_url_simple(u: &str) -> (String, String, String) {
+    let (scheme, rest) = u.split_once("://").unwrap_or(("https", u));
+    let (host_port, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let host = host_port.split(':').next().unwrap_or(host_port);
+    (scheme.to_string(), host.to_string(), path.to_string())
+}
+
+fn parse_iso_ms(s: &str) -> Option<i64> {
+    // Handles Unix-sec strings emitted by export_har or RFC3339 timestamps.
+    if let Some((secs, _)) = s.split_once('.')
+        && let Ok(sec_num) = secs.parse::<i64>()
+    {
+        return Some(sec_num * 1000);
+    }
+    None
+}

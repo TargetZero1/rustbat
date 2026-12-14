@@ -206,12 +206,112 @@ impl MapRemoteRule {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThrottlePreset {
+    #[default]
+    None,
+    Fast4g,
+    Slow3g,
+    HighLatency,
+    Chaos503,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThrottleConfig {
+    pub preset: ThrottlePreset,
+    pub latency_ms: u64,
+    pub jitter_ms: u64,
+    pub bandwidth_kbps: Option<u64>,
+    /// Percentage (0..=100) of requests to fail with HTTP 503 for resilience testing.
+    pub chaos_503_pct: u8,
+}
+
+impl Default for ThrottleConfig {
+    fn default() -> Self {
+        Self::from_preset(ThrottlePreset::None)
+    }
+}
+
+impl ThrottleConfig {
+    pub fn from_preset(preset: ThrottlePreset) -> Self {
+        match preset {
+            ThrottlePreset::None => Self {
+                preset,
+                latency_ms: 0,
+                jitter_ms: 0,
+                bandwidth_kbps: None,
+                chaos_503_pct: 0,
+            },
+            ThrottlePreset::Fast4g => Self {
+                preset,
+                latency_ms: 40,
+                jitter_ms: 10,
+                bandwidth_kbps: Some(10_000),
+                chaos_503_pct: 0,
+            },
+            ThrottlePreset::Slow3g => Self {
+                preset,
+                latency_ms: 250,
+                jitter_ms: 60,
+                bandwidth_kbps: Some(750),
+                chaos_503_pct: 0,
+            },
+            ThrottlePreset::HighLatency => Self {
+                preset,
+                latency_ms: 650,
+                jitter_ms: 150,
+                bandwidth_kbps: Some(4_000),
+                chaos_503_pct: 0,
+            },
+            ThrottlePreset::Chaos503 => Self {
+                preset,
+                latency_ms: 120,
+                jitter_ms: 80,
+                bandwidth_kbps: None,
+                chaos_503_pct: 15,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RewriteTarget {
+    RequestHeader,
+    ResponseHeader,
+    ResponseBody,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RewriteRule {
+    pub id: String,
+    pub enabled: bool,
+    pub name: String,
+    pub match_glob: String,
+    pub target: RewriteTarget,
+    /// Header name (for header targets) or regex/substring pattern (for ResponseBody).
+    pub key_or_pattern: String,
+    /// Replacement value (`None` deletes the header).
+    pub value: Option<String>,
+}
+
+impl RewriteRule {
+    pub fn matches(&self, url: &str) -> bool {
+        self.enabled && wildcard_match(&self.match_glob, url)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RuleSet {
     pub ssl: SslRules,
     pub breakpoints: Vec<BreakpointRule>,
     pub mocks: Vec<MockRule>,
     pub map_remotes: Vec<MapRemoteRule>,
+    #[serde(default)]
+    pub rewrites: Vec<RewriteRule>,
+    #[serde(default)]
+    pub throttle: ThrottleConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

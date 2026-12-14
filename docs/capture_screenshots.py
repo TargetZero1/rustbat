@@ -75,6 +75,9 @@ MOCK_DATA = {
             "req_bytes": 4120,
             "res_bytes": 18432,
             "duration_ms": 1482.4,
+            "dns_ms": 4.1,
+            "tcp_ms": 18.2,
+            "tls_ms": 34.6,
             "ttfb_ms": 214.2,
             "content_type": "text/event-stream",
             "process": {"pid": 14820, "name": "cursor.exe", "exe_path": None},
@@ -138,7 +141,10 @@ MOCK_DATA = {
             "req_bytes": 612,
             "res_bytes": 844,
             "duration_ms": 388.2,
-            "ttfb_ms": 342.0,
+            "dns_ms": 8.4,
+            "tcp_ms": 22.0,
+            "tls_ms": 41.2,
+            "ttfb_ms": 240.0,
             "content_type": "application/json",
             "process": {"pid": 9214, "name": "node.exe", "exe_path": None},
             "llm": None,
@@ -238,6 +244,9 @@ MOCK_DATA = {
             "req_bytes": 2180,
             "res_bytes": 9640,
             "duration_ms": 940.7,
+            "dns_ms": 5.2,
+            "tcp_ms": 19.8,
+            "tls_ms": 38.0,
             "ttfb_ms": 195.0,
             "content_type": "text/event-stream",
             "process": {"pid": 18204, "name": "python.exe", "exe_path": None},
@@ -459,6 +468,14 @@ def main():
         page.get_by_role("button", name="LLM Turn").click()
         page.wait_for_timeout(300)
         page.screenshot(path=str(OUT / "rustbat-llm-turn.png"))
+
+        # Open AI Observatory modal
+        page.get_by_role("button", name="AI Stats").click()
+        page.wait_for_timeout(300)
+        page.screenshot(path=str(OUT / "rustbat-ai-observatory.png"))
+        page.keyboard.press("Escape")
+        page.mouse.click(10, 10)
+        page.wait_for_timeout(200)
 
         # Switch to Lab Light theme
         page.locator("button[title='Toggle Obsidian / Lab Light theme']").click()

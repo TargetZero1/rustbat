@@ -4,11 +4,13 @@ import type {
   AiInspection,
   FlowDetail,
   FlowSummary,
+  GraphQlView,
   HeaderEntry,
   ProtoDecodeResult,
   ProxyStatus,
   RuleSet,
   StreamFrame,
+  ThrottlePreset,
 } from "./types";
 
 declare global {
@@ -139,6 +141,42 @@ export async function bypassSslHost(host: string): Promise<RuleSet> {
 export async function clearFlows(): Promise<void> {
   if (!isTauri()) return;
   return invoke("cmd_clear_flows");
+}
+
+export async function sendCustomRequest(args: {
+  method: string;
+  url: string;
+  headers: HeaderEntry[];
+  body: string;
+}): Promise<FlowSummary> {
+  return invoke("cmd_send_custom_request", args);
+}
+
+export async function getGraphQl(flowId: string): Promise<GraphQlView | null> {
+  if (!isTauri()) return null;
+  return invoke("cmd_get_graphql", { flowId });
+}
+
+export async function setThrottle(preset: ThrottlePreset): Promise<RuleSet> {
+  if (!isTauri()) {
+    return {
+      ssl: { mode: "denylist", allowlist: [], denylist: [] },
+      breakpoints: [],
+      mocks: [],
+      map_remotes: [],
+      rewrites: [],
+      throttle: { preset, latency_ms: 0, jitter_ms: 0, chaos_503_pct: 0 },
+    };
+  }
+  return invoke("cmd_set_throttle", { preset });
+}
+
+export async function importHar(harJson: string): Promise<number> {
+  return invoke("cmd_import_har", { harJson });
+}
+
+export async function exportHar(includeSecrets = false): Promise<string> {
+  return invoke("cmd_export_har", { includeSecrets, limit: 500 });
 }
 
 export async function setWindowTheme(theme: "obsidian" | "lab"): Promise<void> {

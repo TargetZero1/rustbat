@@ -1,12 +1,24 @@
-import { useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import type { FlowSummary, Protocol } from "../types";
+
+export interface ContextActionHandlers {
+  onReplay: (id: string) => void;
+  onEditReplay: (id: string) => void;
+  onMockFromResponse: (id: string) => void;
+  onAddBreakpoint: (f: FlowSummary) => void;
+  onCopyAs: (id: string, fmt: "curl" | "fetch" | "python" | "rust") => void;
+  onPinDiff: (id: string) => void;
+  onFocusHost: (host: string) => void;
+  onBypassSsl: (host: string) => void;
+}
 
 interface FlowTableProps {
   flows: FlowSummary[];
   selectedId: string | null;
   diffPinId: string | null;
   onSelect: (id: string) => void;
+  actions: ContextActionHandlers;
 }
 
 export function formatBytes(n: number): string {
@@ -53,6 +65,8 @@ function protoMeta(proto: Protocol): { label: string; cls: string } {
       return { label: "MCP", cls: "pill proto-mcp" };
     case "grpc":
       return { label: "gRPC", cls: "pill proto-grpc" };
+    case "graphql":
+      return { label: "GQL", cls: "pill proto-gql" };
     case "websocket":
       return { label: "WS", cls: "pill proto-ws" };
     case "sse":
@@ -66,10 +80,40 @@ function protoMeta(proto: Protocol): { label: string; cls: string } {
   }
 }
 
-export function FlowTable({ flows, selectedId, diffPinId, onSelect }: FlowTableProps) {
+export function FlowTable({
+  flows,
+  selectedId,
+  diffPinId,
+  onSelect,
+  actions,
+}: FlowTableProps) {
   const parentRef = useRef<HTMLDivElement | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; flow: FlowSummary } | null>(null);
 
-  const maxDur = flows.reduce((acc, f) => Math.max(acc, f.duration_ms ?? 1), 100);
+  useEffect(() => {
+    if (!menu) return;
+    const close = () => setMenu(null);
+    window.addEventListener("click", close);
+    window.addEventListener("keydown", close);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("keydown", close);
+    };
+  }, [menu]);
+
+  // True Chrome DevTools / Proxyman time-aligned waterfall window across visible flows.
+  const wfWindow = useMemo(() => {
+    if (flows.length === 0) return { minTs: 0, span: 1000 };
+    let minTs = Infinity;
+    let maxTs = -Infinity;
+    for (const f of flows) {
+      const s = f.started_at_ms;
+      const e = s + Math.max(f.duration_ms ?? 10, 10);
+      if (s < minTs) minTs = s;
+      if (e > maxTs) maxTs = e;
+    }
+    return { minTs, span: Math.max(maxTs - minTs, 250) };
+  }, [flows]);
 
   const virtualizer = useVirtualizer({
     count: flows.length,
@@ -96,8 +140,8 @@ export function FlowTable({ flows, selectedId, diffPinId, onSelect }: FlowTableP
         <div className="empty-state">
           <div style={{ fontWeight: 600, color: "var(--ink-secondary)" }}>No captured traffic</div>
           <div style={{ fontSize: "11.5px" }}>
-            Enable System Proxy or launch a Proxied Terminal to inspect HTTP/2, gRPC, WebSocket, and
-            LLM streams.
+            Enable System Proxy, launch a Proxied Terminal, press <span className="kbd">Ctrl+N</span>{" "}
+            to craft a request, or drop a <code className="mono">.har</code> file here.
           </div>
         </div>
       </div>
@@ -126,16 +170,38 @@ export function FlowTable({ flows, selectedId, diffPinId, onSelect }: FlowTableP
             const isSelected = f.id === selectedId;
             const isPaused = f.state === "paused";
             const pm = protoMeta(f.protocol);
-            const dur = f.duration_ms ?? 0;
-            const ttfb = Math.min(f.ttfb_ms ?? dur * 0.45, dur);
-            const totalPct = Math.max(2, Math.min(100, (dur / maxDur) * 100));
-            const waitPct = dur > 0 ? Math.min(totalPct, (ttfb / maxDur) * 100) : totalPct;
-            const dlPct = Math.max(0, totalPct - waitPct);
+
+            const dur = Math.max(f.duration_ms ?? 0, 1);
+            const startPct = Math.max(
+              0,
+              Math.min(96, ((f.started_at_ms - wfWindow.minTs) / wfWindow.span) * 100)
+            );
+            const totalPct = Math.max(2.5, Math.min(100 - startPct, (dur / wfWindow.span) * 100));
+
+            const dns = Math.max(0, f.dns_ms ?? 0);
+            const tcp = Math.max(0, f.tcp_ms ?? 0);
+            const tls = Math.max(0, f.tls_ms ?? 0);
+            const ttfb = Math.max(0, f.ttfb_ms ?? Math.max(0, dur - dns - tcp - tls) * 0.5);
+            const dl = Math.max(0, dur - dns - tcp - tls - ttfb);
+            const sumPhases = Math.max(dns + tcp + tls + ttfb + dl, 1);
+
+            const tooltip = `DNS ${formatMs(f.dns_ms)} · TCP ${formatMs(f.tcp_ms)} · TLS ${formatMs(
+              f.tls_ms
+            )} · TTFB ${formatMs(f.ttfb_ms)} · Total ${formatMs(f.duration_ms)}`;
 
             return (
               <div
                 key={f.id}
                 onClick={() => onSelect(f.id)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  onSelect(f.id);
+                  setMenu({
+                    x: Math.min(e.clientX, window.innerWidth - 220),
+                    y: Math.min(e.clientY, window.innerHeight - 310),
+                    flow: f,
+                  });
+                }}
                 className={`flow-row flow-grid-cols${isSelected ? " selected" : ""}${
                   isPaused ? " paused" : ""
                 }`}
@@ -162,31 +228,177 @@ export function FlowTable({ flows, selectedId, diffPinId, onSelect }: FlowTableP
                 <span className="mono cell-trunc" style={{ color: "var(--ink-secondary)" }}>
                   {f.mocked ? "[MOCK] " : f.replayed ? "[REPLAY] " : ""}
                   {f.llm?.model ? `[${f.llm.model}] ` : ""}
+                  {f.graphql_op ? `[${f.graphql_op}] ` : ""}
                   {f.path}
                 </span>
-                <span className="mono cell-right cell-trunc" style={{ color: "var(--ink-secondary)" }}>
+                <span
+                  className="mono cell-right cell-trunc"
+                  style={{ color: "var(--ink-secondary)" }}
+                >
                   {formatBytes(f.res_bytes)}
                 </span>
                 <span className="mono cell-right cell-trunc" style={{ color: "var(--ink-primary)" }}>
                   {formatMs(f.duration_ms)}
                 </span>
-                <div className="wf-track" title={`TTFB ${formatMs(f.ttfb_ms)} / Total ${formatMs(f.duration_ms)}`}>
+                <div className="wf-track" title={tooltip}>
                   <div
-                    className="wf-seg"
-                    style={{ width: `${waitPct}%`, background: "var(--wf-ttfb)" }}
-                  />
-                  {dlPct > 0 && (
-                    <div
-                      className="wf-seg"
-                      style={{ width: `${dlPct}%`, background: "var(--wf-dl)" }}
-                    />
-                  )}
+                    className="wf-bar"
+                    style={{ left: `${startPct}%`, width: `${totalPct}%` }}
+                  >
+                    {dns > 0 && (
+                      <div
+                        className="wf-seg"
+                        style={{ width: `${(dns / sumPhases) * 100}%`, background: "var(--wf-dns)" }}
+                      />
+                    )}
+                    {tcp > 0 && (
+                      <div
+                        className="wf-seg"
+                        style={{ width: `${(tcp / sumPhases) * 100}%`, background: "var(--wf-tcp)" }}
+                      />
+                    )}
+                    {tls > 0 && (
+                      <div
+                        className="wf-seg"
+                        style={{ width: `${(tls / sumPhases) * 100}%`, background: "var(--wf-tls)" }}
+                      />
+                    )}
+                    {ttfb > 0 && (
+                      <div
+                        className="wf-seg"
+                        style={{
+                          width: `${(ttfb / sumPhases) * 100}%`,
+                          background: "var(--wf-ttfb)",
+                        }}
+                      />
+                    )}
+                    {dl > 0 && (
+                      <div
+                        className="wf-seg"
+                        style={{ width: `${(dl / sumPhases) * 100}%`, background: "var(--wf-dl)" }}
+                      />
+                    )}
+                  </div>
                 </div>
               </div>
             );
           })}
         </div>
       </div>
+
+      {menu && (
+        <div
+          className="ctx-menu"
+          style={{ left: menu.x, top: menu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            className="ctx-item"
+            onClick={() => {
+              actions.onReplay(menu.flow.id);
+              setMenu(null);
+            }}
+          >
+            <span>Replay Request</span>
+            <span className="kbd">r</span>
+          </button>
+          <button
+            className="ctx-item"
+            onClick={() => {
+              actions.onEditReplay(menu.flow.id);
+              setMenu(null);
+            }}
+          >
+            <span>Edit & Replay in Composer</span>
+          </button>
+          <button
+            className="ctx-item"
+            onClick={() => {
+              actions.onMockFromResponse(menu.flow.id);
+              setMenu(null);
+            }}
+          >
+            <span style={{ color: "var(--accent)" }}>Mock This Response (1-Click)</span>
+          </button>
+          <button
+            className="ctx-item"
+            onClick={() => {
+              actions.onAddBreakpoint(menu.flow);
+              setMenu(null);
+            }}
+          >
+            <span>Add Breakpoint on Route</span>
+            <span className="kbd">b</span>
+          </button>
+          <div className="ctx-sep" />
+          <button
+            className="ctx-item"
+            onClick={() => {
+              actions.onCopyAs(menu.flow.id, "curl");
+              setMenu(null);
+            }}
+          >
+            <span>Copy as cURL</span>
+            <span className="kbd">c</span>
+          </button>
+          <button
+            className="ctx-item"
+            onClick={() => {
+              actions.onCopyAs(menu.flow.id, "fetch");
+              setMenu(null);
+            }}
+          >
+            <span>Copy as JS fetch()</span>
+          </button>
+          <button
+            className="ctx-item"
+            onClick={() => {
+              actions.onCopyAs(menu.flow.id, "python");
+              setMenu(null);
+            }}
+          >
+            <span>Copy as Python httpx</span>
+          </button>
+          <button
+            className="ctx-item"
+            onClick={() => {
+              actions.onCopyAs(menu.flow.id, "rust");
+              setMenu(null);
+            }}
+          >
+            <span>Copy as Rust reqwest</span>
+          </button>
+          <div className="ctx-sep" />
+          <button
+            className="ctx-item"
+            onClick={() => {
+              actions.onPinDiff(menu.flow.id);
+              setMenu(null);
+            }}
+          >
+            <span>Pin as Diff Baseline</span>
+            <span className="kbd">d</span>
+          </button>
+          <button
+            className="ctx-item"
+            onClick={() => {
+              actions.onFocusHost(menu.flow.host);
+              setMenu(null);
+            }}
+          >
+            <span>Focus Host: {menu.flow.host}</span>
+          </button>
+          <button
+            className="ctx-item"
+            onClick={() => {
+              actions.onBypassSsl(menu.flow.host);
+              setMenu(null);
+            }}
+          >
+            <span style={{ color: "var(--warn)" }}>Bypass SSL for {menu.flow.host}</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 }

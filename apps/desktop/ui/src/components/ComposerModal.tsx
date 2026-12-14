@@ -5,28 +5,28 @@ import type { FlowDetail, HeaderEntry } from "../types";
 interface ComposerModalProps {
   source: FlowDetail | null;
   onSend: (args: {
-    flowId: string;
+    flowId?: string;
     method: string;
     url: string;
-    setHeaders: HeaderEntry[];
-    bodyOverride?: string;
+    headers: HeaderEntry[];
+    body: string;
   }) => Promise<void>;
   onClose: () => void;
 }
 
 export function ComposerModal({ source, onSend, onClose }: ComposerModalProps) {
   const [method, setMethod] = useState(source?.summary.method ?? "GET");
-  const [url, setUrl] = useState(source?.summary.url ?? "");
+  const [url, setUrl] = useState(source?.summary.url ?? "https://httpbin.org/get");
   const [headersText, setHeadersText] = useState(
-    (source?.req_headers ?? [])
-      .filter((h) => !["host", "content-length"].includes(h.name.toLowerCase()))
-      .map((h) => `${h.name}: ${h.value}`)
-      .join("\n")
+    source
+      ? source.req_headers
+          .filter((h) => !["host", "content-length"].includes(h.name.toLowerCase()))
+          .map((h) => `${h.name}: ${h.value}`)
+          .join("\n")
+      : "Accept: application/json\nUser-Agent: Rustbat/0.1"
   );
   const [body, setBody] = useState(source?.req_body_text ?? "");
   const [sending, setSending] = useState(false);
-
-  if (!source) return null;
 
   const submit = async () => {
     setSending(true);
@@ -41,11 +41,11 @@ export function ComposerModal({ source, onSend, onClose }: ComposerModalProps) {
           return [{ name: line.slice(0, idx).trim(), value: line.slice(idx + 1).trim() }];
         });
       await onSend({
-        flowId: source.summary.id,
+        flowId: source?.summary.id,
         method,
         url,
-        setHeaders: parsedHeaders,
-        bodyOverride: body,
+        headers: parsedHeaders,
+        body,
       });
       onClose();
     } finally {
@@ -57,7 +57,9 @@ export function ComposerModal({ source, onSend, onClose }: ComposerModalProps) {
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
-          <span>Edit & Replay Request (#{source.summary.seq})</span>
+          <span>
+            {source ? `Edit & Replay Request (#${source.summary.seq})` : "New Request Composer"}
+          </span>
           <button className="btn btn-ghost btn-icon" onClick={onClose}>
             <X size={14} />
           </button>
@@ -80,6 +82,7 @@ export function ComposerModal({ source, onSend, onClose }: ComposerModalProps) {
               style={{ flex: 1 }}
               value={url}
               onChange={(e) => setUrl(e.target.value)}
+              placeholder="https://api.example.com/v1/..."
             />
             <button className="btn btn-active" disabled={sending} onClick={submit}>
               <Send size={12} /> {sending ? "Sending..." : "Send"}

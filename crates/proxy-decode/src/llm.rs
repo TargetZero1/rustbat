@@ -68,6 +68,9 @@ pub fn detect_protocol(
     if is_mcp_endpoint(path, req_body) {
         return Protocol::Mcp;
     }
+    if crate::graphql::extract_graphql_op_label(path, req_body).is_some() {
+        return Protocol::GraphQl;
+    }
     if ct_res.contains("text/event-stream") || ct_res.contains("application/x-ndjson") {
         return Protocol::Sse;
     }

@@ -98,6 +98,15 @@ enum Commands {
         #[arg(short, long, default_value_t = 8888)]
         port: u16,
     },
+    /// Wrap any local stdio MCP server to capture its live JSON-RPC calls into Rustbat.
+    McpWrap {
+        /// Label shown in Rustbat's Host column (defaults to wrapped executable name).
+        #[arg(long)]
+        name: Option<String>,
+        /// Target MCP server command and arguments (after `--`).
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
     /// Run the hardened 14-tool stdio JSON-RPC 2.0 MCP server (redacted & read-only by default).
     Mcp {
         /// Allow active replay tool (`replay_flow`).
@@ -423,6 +432,10 @@ async fn run(cli: Cli) -> Result<()> {
             launch_proxied_terminal(port, pem)?;
             Ok(())
         }
+        Commands::McpWrap { name, command } => {
+            let store = FlowStore::open(&data_dir)?;
+            run_mcp_stdio_wrapper(store, name, command).await
+        }
         Commands::Mcp {
             allow_replay,
             allow_rules,
@@ -444,4 +457,229 @@ async fn run(cli: Cli) -> Result<()> {
             .await
         }
     }
+}
+
+/// Transparently proxy a child stdio MCP server while recording every JSON-RPC 2.0
+/// request/response pair into Rustbat's local SQLite store with measured latency.
+async fn run_mcp_stdio_wrapper(
+    store: Arc<FlowStore>,
+    name: Option<String>,
+    command: Vec<String>,
+) -> Result<()> {
+    use chrono::Utc;
+    use serde_json::Value;
+    use std::collections::HashMap;
+    use std::process::Stdio;
+    use std::sync::Mutex;
+    use std::time::Instant;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let program = command.first().context("missing MCP command")?.clone();
+    let label = name.unwrap_or_else(|| {
+        std::path::Path::new(&program)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| program.clone())
+    });
+
+    let mut child = tokio::process::Command::new(&program)
+        .args(&command[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .with_context(|| format!("failed to spawn wrapped MCP server `{program}`"))?;
+
+    let child_pid = child.id().unwrap_or(0);
+    let mut child_stdin = child.stdin.take().context("child stdin missing")?;
+    let child_stdout = child.stdout.take().context("child stdout missing")?;
+
+    struct PendingMcpCall {
+        started: Instant,
+        started_at_ms: i64,
+        path: String,
+        req_body: String,
+    }
+
+    let pending: Arc<Mutex<HashMap<String, PendingMcpCall>>> = Arc::new(Mutex::new(HashMap::new()));
+
+    // Task 1: parent stdin -> child stdin (capture JSON-RPC requests)
+    let pending_in = Arc::clone(&pending);
+    let store_in = Arc::clone(&store);
+    let label_in = label.clone();
+    let in_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(tokio::io::stdin());
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+            let trimmed = line.trim();
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                let method = val
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("notification")
+                    .to_string();
+                let tool = val
+                    .pointer("/params/name")
+                    .and_then(Value::as_str)
+                    .map(|t| format!("/mcp/{method}/{t}"))
+                    .unwrap_or_else(|| format!("/mcp/{method}"));
+                if let Some(id_val) = val.get("id") {
+                    if let Ok(mut map) = pending_in.lock() {
+                        map.insert(
+                            id_val.to_string(),
+                            PendingMcpCall {
+                                started: Instant::now(),
+                                started_at_ms: Utc::now().timestamp_millis(),
+                                path: tool,
+                                req_body: trimmed.to_string(),
+                            },
+                        );
+                    }
+                } else {
+                    record_mcp_flow(
+                        &store_in,
+                        &label_in,
+                        child_pid,
+                        &tool,
+                        Utc::now().timestamp_millis(),
+                        0.0,
+                        trimmed,
+                        "",
+                        Some(204),
+                    );
+                }
+            }
+            if child_stdin.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+            let _ = child_stdin.flush().await;
+            line.clear();
+        }
+    });
+
+    // Task 2: child stdout -> parent stdout (correlate responses and persist)
+    let mut stdout = tokio::io::stdout();
+    let mut out_reader = BufReader::new(child_stdout);
+    let mut out_line = String::new();
+    while out_reader.read_line(&mut out_line).await.unwrap_or(0) > 0 {
+        let trimmed = out_line.trim();
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+            && let Some(id_val) = val.get("id")
+        {
+            let matched = pending
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&id_val.to_string()));
+            if let Some(call) = matched {
+                let dur = (call.started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                let status = if val.get("error").is_some()
+                    || val.pointer("/result/isError").and_then(Value::as_bool) == Some(true)
+                {
+                    500
+                } else {
+                    200
+                };
+                record_mcp_flow(
+                    &store,
+                    &label,
+                    child_pid,
+                    &call.path,
+                    call.started_at_ms,
+                    dur,
+                    &call.req_body,
+                    trimmed,
+                    Some(status),
+                );
+            }
+        }
+        stdout.write_all(out_line.as_bytes()).await?;
+        stdout.flush().await?;
+        out_line.clear();
+    }
+
+    in_task.abort();
+    let _ = child.wait().await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_mcp_flow(
+    store: &FlowStore,
+    host_label: &str,
+    pid: u32,
+    path: &str,
+    started_at_ms: i64,
+    dur_ms: f64,
+    req_body: &str,
+    res_body: &str,
+    status: Option<u16>,
+) {
+    use proxy_model::{
+        FlowDetail, FlowState, FlowSummary, HeaderEntry, ProcessInfo, Protocol, TimingBreakdown,
+    };
+
+    let summary = FlowSummary {
+        id: FlowDetail::new_id(),
+        seq: store.next_seq(),
+        started_at_ms,
+        method: "RPC".into(),
+        scheme: "stdio".into(),
+        host: host_label.to_string(),
+        path: path.to_string(),
+        url: format!("stdio://{host_label}{path}"),
+        status,
+        protocol: Protocol::Mcp,
+        state: if status.is_some_and(|s| s >= 400) {
+            FlowState::Error
+        } else {
+            FlowState::Completed
+        },
+        paused_phase: None,
+        req_bytes: req_body.len() as u64,
+        res_bytes: res_body.len() as u64,
+        duration_ms: Some(dur_ms),
+        dns_ms: None,
+        tcp_ms: None,
+        tls_ms: None,
+        ttfb_ms: Some(dur_ms),
+        content_type: Some("application/json-rpc".into()),
+        process: Some(ProcessInfo {
+            pid,
+            name: host_label.to_string(),
+            exe_path: None,
+        }),
+        llm: None,
+        graphql_op: None,
+        error: None,
+        tls_pinning_suspected: false,
+        mocked: false,
+        replayed: false,
+    };
+    let detail = FlowDetail {
+        summary,
+        http_version: "MCP/stdio".into(),
+        timing: TimingBreakdown {
+            started_at_ms,
+            ttfb_ms: Some(dur_ms),
+            total_ms: Some(dur_ms),
+            ..Default::default()
+        },
+        req_headers: vec![HeaderEntry::new("x-transport", "stdio-jsonrpc-2.0")],
+        res_headers: vec![HeaderEntry::new("content-type", "application/json")],
+        req_body_text: Some(req_body.to_string()),
+        req_body_b64: None,
+        req_body_size: req_body.len() as u64,
+        req_body_truncated: false,
+        res_body_text: (!res_body.is_empty()).then(|| res_body.to_string()),
+        res_body_b64: None,
+        res_body_size: res_body.len() as u64,
+        res_body_truncated: false,
+        req_sha256: None,
+        res_sha256: None,
+        stream_frames_count: 0,
+        grpc_status: None,
+        grpc_message: None,
+        notes: Some("Captured via `rustbat mcp-wrap` stdio proxy".into()),
+    };
+    let _ = store.upsert_flow(&detail, Some(req_body.as_bytes()), Some(res_body.as_bytes()));
 }

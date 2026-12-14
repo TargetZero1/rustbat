@@ -1,20 +1,43 @@
 # Rustbat
 
-**Local-first, zero-UAC Windows & cross-platform MITM HTTP/2, gRPC, WebSocket, SSE & AI/LLM Traffic Studio in pure Rust — with a 14-tool redacted MCP server.**
+**Local-first, zero-UAC Windows & cross-platform MITM HTTP/2, gRPC, WebSocket, SSE, GraphQL & AI/LLM/MCP Traffic Studio in pure Rust — with a 14-tool redacted MCP server.**
 
-> **Zero cloud accounts · Zero telemetry · Zero kernel drivers · `#![forbid(unsafe_code)]` across 7 of 8 crates**
+> **Zero cloud accounts · Zero telemetry · Zero kernel drivers · `#![forbid(unsafe_code)]` across 7 of 8 crates · ~3.4 MB Windows installer**
+
+![Rustbat Studio Dark](docs/images/rustbat-studio-dark.png)
 
 ---
 
-## Why Rustbat
+## How Rustbat Compares
 
-| Problem with Incumbents | Rustbat |
-| :--- | :--- |
-| Subscription lockouts & forced accounts (Fiddler Everywhere, Charles nag screens, Postman cloud) | **100% offline MIT open-source**, local SQLite WAL + FTS5 + zstd blob spill |
-| Blind to modern streaming AI/LLM & MCP traffic | Native **OpenAI (Chat + Responses), Anthropic, Gemini & MCP** coalescer (TTFT, TPS, cached/reasoning tokens, tool calls, cost) |
-| Copy-pasting giant cURL/JSON payloads into AI coding agents | Built-in **14-tool stdio MCP server** with deterministic secret redaction (`[REDACTED len=N fp=xxxxxx]`) |
-| Breaking Windows networking after a crash or untrusted CA | **Zero-UAC CurrentUser Root CA**, default pinned-app TLS passthrough, **Dead-Man's-Switch Watchdog** restores WinINet proxy even on `taskkill /F` |
-| Node.js & Python ignoring Windows system proxy/CA | 1-click **Proxied Terminal** pre-wired with `HTTP_PROXY`, `NODE_EXTRA_CA_CERTS`, `NODE_USE_ENV_PROXY=1`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` |
+| Feature | **Rustbat** | Proxyman | Reqable | Fiddler Everywhere | Charles Proxy | Akev | Caido |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **License & Price** | **MIT · Free forever** | $89–$99 / 1 device (1yr updates) | Free (3-rule cap) / ~$50/yr Pro | $7–$37/mo subscription | $50 perpetual (nag trial) | AGPL core / $49 Pro paywall | $20–$45/mo |
+| **Login / Cloud Telemetry** | **None (100% offline)** | Offline (license key) | Optional account/cloud | **Mandatory cloud login** | Offline (license key) | Offline (Pro key) | Cloud / local account |
+| **Desktop Engine & Footprint** | **Pure Rust + Tauri (~3.4 MB NSIS)** | Swift (macOS) / **Electron (Windows)** | Flutter + C++ | **Electron + .NET/Node** | Java (JVM heap) | Rust + Tauri | Rust CLI / **Electron UI** |
+| **Native AI / LLM / SSE Inspector** | **Yes (TTFT, TPS, cache/reasoning, cost, AI Observatory)** | Basic SSE | Basic SSE | No | No | Partial | No |
+| **MCP Support (Read + Write)** | **14 tools · FREE · Redacted by default + `mcp-wrap` stdio proxy** | No | Write paywalled (Pro) | No | No | Write paywalled (Pro) | No |
+| **Rules (Mock, Rewrite, Map Remote, Breakpoint, Throttle/Chaos)** | **Unlimited · 1-Click Mock from row** | Capped on Free | **3-rule cap on Free** | Paid tiers | Unlimited | Paywalled scripting | AppSec-focused (no Map Local/Throttle UI) |
+| **Timing Waterfall & Brushable Timeline** | **5-phase time-aligned (DNS/TCP/TLS/TTFB/DL) + SVG brush** | Basic waterfall | Basic waterfall | Timeline chart | Basic chart | Basic | Request list |
+| **Windows Safety** | **Zero-UAC CA + Dead-Man's-Switch Watchdog + 1-click Proxied Terminal** | Standard proxy | Standard proxy | Standard proxy | Standard proxy | Transparent Linux-only | Manual proxy |
+
+---
+
+## Screenshots
+
+| AI & MCP Observatory | LLM Turn & Tool-Call Inspector | Lab Light Theme |
+| :---: | :---: | :---: |
+| ![AI Observatory](docs/images/rustbat-ai-observatory.png) | ![LLM Turn](docs/images/rustbat-llm-turn.png) | ![Lab Light](docs/images/rustbat-studio-light.png) |
+
+---
+
+## Highlights
+
+- **High-throughput MITM Core (`proxy-core`, `proxy-ca`):** Custom `hyper` 1 + `rustls` 0.23 (`ring`) engine with **multiplexed per-origin HTTP/2 upstream connection pooling**, explicit **4-phase timing instrumentation (`dns_ms`, `tcp_ms`, `tls_ms`, `ttfb_ms`, `ttft_ms`, `total_ms`)**, WebSocket frame interception, zero-buffer streaming SSE tap (250 ms live UI updates), default pinned-app SNI passthrough + auto-pinning detection, and reusable ECDSA P-256 leaf key + `moka` 4096-entry LRU cert cache.
+- **Full Traffic Manipulation & Fault Injection:** Unlimited **Breakpoints** (pause/edit/resume live request & response), **Mock / Map Local** (plus right-click **1-Click Mock This Response**), **Map Remote**, **Header & Body Rewrites**, **Network Throttling & Chaos 503** (`Fast 4G`, `Slow 3G`, `High Latency`, `Chaos 503`), **Request Composer** (`Ctrl+N` / Edit & Replay), and **HAR 1.2 Import & Export** (including drag-and-drop).
+- **Protocol-Aware Decoding (`proxy-decode`):** Bounded `gzip`/`deflate`/`br`/`zstd` decompression, **GraphQL** operation/query/variables/errors decoder, schema-less **gRPC/Protobuf** wire decoder, **OpenAI (Chat + Responses) / Anthropic / Gemini / MCP** coalescer, **CodeMirror 6** folding JSON + **MergeView Diff**, collapsible **JSON Tree Explorer** (1-click Copy JSONPath), and **16-byte Wireshark Hex + ASCII Dump**.
+- **Stdio MCP Interceptor (`rustbat mcp-wrap`):** Transparently wrap any local stdio MCP server (`rustbat mcp-wrap -- npx @modelcontextprotocol/server-filesystem .`) to correlate JSON-RPC requests/responses, measure latency, flag errors, and view them live inside Rustbat's UI & AI Observatory.
+- **Zero-UAC Windows Reliability (`net-win32`):** Installs Root CA into `CurrentUser\ROOT` without admin rights, toggles WinINet with a persistent `proxy_sentinel.json`, spawns a self-contained out-of-process **Dead-Man's-Switch Watchdog** (restores system proxy even after `taskkill /F`), attributes loopback PIDs via `GetExtendedTcpTable`, and launches a 1-click **Proxied Terminal** wired for Node.js (`NODE_EXTRA_CA_CERTS`, `NODE_USE_ENV_PROXY=1`), Python (`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`), and curl.
 
 ---
 
@@ -23,17 +46,17 @@
 ```text
 rustbat/
 ├── crates/
-│   ├── proxy-model/   # #![forbid(unsafe_code)] Flow, Timing, Rules, filter grammar, deterministic secret redactor
+│   ├── proxy-model/   # #![forbid(unsafe_code)] Flow, 5-phase Timing, Rules, filter grammar, deterministic secret redactor
 │   ├── proxy-ca/      # #![forbid(unsafe_code)] Root CA + rcgen + reusable P-256 leaf key + moka LRU cert cache
 │   ├── net-win32/     # ONLY unsafe crate: WinINet proxy, CurrentUser Root CA, sentinel/watchdog, GetExtendedTcpTable PID attribution
-│   ├── proxy-decode/  # #![forbid(unsafe_code)] gzip/deflate/br/zstd, schema-less gRPC/Protobuf, LLM/MCP SSE parser, HAR/cURL/Diff
+│   ├── proxy-decode/  # #![forbid(unsafe_code)] gzip/deflate/br/zstd, GraphQL, schema-less gRPC/Protobuf, LLM/MCP SSE, HAR import/export, cURL/fetch/httpx/reqwest, Diff
 │   ├── proxy-store/   # #![forbid(unsafe_code)] rusqlite WAL + FTS5 full-text search + zstd disk spill (>=64 KiB)
-│   └── proxy-core/    # #![forbid(unsafe_code)] Custom hyper v1 + rustls + H2 + WS MITM, zero-buffer SSE tap, Breakpoints/Mocks/Replay
+│   └── proxy-core/    # #![forbid(unsafe_code)] hyper v1 + rustls + pooled H2 + WS MITM, zero-buffer SSE tap, Breakpoints/Mocks/Rewrites/Throttle/Composer
 └── apps/
-    ├── cli/           # #![forbid(unsafe_code)] `rustbat` CLI + 14-tool hardened stdio JSON-RPC 2.0 MCP server
+    ├── cli/           # #![forbid(unsafe_code)] `rustbat` CLI + `mcp-wrap` stdio proxy + 14-tool hardened stdio JSON-RPC 2.0 MCP server
     └── desktop/
-        ├── src-tauri/ # #![forbid(unsafe_code)] Tauri 2.13 shell, IPC, System Tray, single-instance
-        └── ui/        # React 19 + TypeScript + CodeMirror 6 (folding JSON + MergeView Diff) + TanStack Virtual
+        ├── src-tauri/ # #![forbid(unsafe_code)] Tauri 2.13 shell, 24 IPC commands, self-contained `--watchdog-pid`, System Tray, single-instance
+        └── ui/        # React 19 + TypeScript + CodeMirror 6 (JSON + MergeView Diff) + TanStack Virtual + Brushable SVG Timeline + AI Observatory
 ```
 
 ---
@@ -50,6 +73,9 @@ rustbat ca install
 
 # Launch PowerShell pre-configured for Node.js, Python, and curl
 rustbat terminal --port 8888
+
+# Intercept and record any local stdio MCP server into Rustbat's live session & AI Observatory
+rustbat mcp-wrap --name fs-mcp -- npx -y @modelcontextprotocol/server-filesystem .
 
 # Query, inspect, and export captured traffic
 rustbat list --query "proto:llm status:>=200" --limit 25
@@ -102,4 +128,4 @@ cargo tauri build
 
 ## License & Disclaimer
 
-MIT License — see [LICENSE](LICENSE). Rustbat is an independent open-source project and is not affiliated with Progress/Telerik (Fiddler), Proxyman, Charles Proxy, Postman, Anthropic, OpenAI, or Microsoft.
+MIT License — see [LICENSE](LICENSE). Rustbat is an independent open-source project and is not affiliated with Progress/Telerik (Fiddler), Proxyman, Reqable, Charles Proxy, Akev, Caido, Postman, Anthropic, OpenAI, or Microsoft.

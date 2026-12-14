@@ -4,6 +4,7 @@ export type Protocol =
   | "websocket"
   | "sse"
   | "grpc"
+  | "graphql"
   | "llm"
   | "mcp"
   | "tunnel";
@@ -63,10 +64,14 @@ export interface FlowSummary {
   req_bytes: number;
   res_bytes: number;
   duration_ms?: number | null;
+  dns_ms?: number | null;
+  tcp_ms?: number | null;
+  tls_ms?: number | null;
   ttfb_ms?: number | null;
   content_type?: string | null;
   process?: ProcessInfo | null;
   llm?: LlmSummary | null;
+  graphql_op?: string | null;
   error?: string | null;
   tls_pinning_suspected: boolean;
   mocked: boolean;
@@ -188,11 +193,41 @@ export interface MapRemoteRule {
   target_base: string;
 }
 
+export type ThrottlePreset = "none" | "fast4g" | "slow3g" | "high_latency" | "chaos503";
+
+export interface ThrottleConfig {
+  preset: ThrottlePreset;
+  latency_ms: number;
+  jitter_ms: number;
+  bandwidth_kbps?: number | null;
+  chaos_503_pct: number;
+}
+
+export interface RewriteRule {
+  id: string;
+  enabled: boolean;
+  name: string;
+  match_glob: string;
+  target: "request_header" | "response_header" | "response_body";
+  key_or_pattern: string;
+  value?: string | null;
+}
+
+export interface GraphQlView {
+  operation_type: string;
+  operation_name?: string | null;
+  query: string;
+  variables?: unknown;
+  errors?: unknown;
+}
+
 export interface RuleSet {
   ssl: SslRules;
   breakpoints: BreakpointRule[];
   mocks: MockRule[];
   map_remotes: MapRemoteRule[];
+  rewrites?: RewriteRule[];
+  throttle?: ThrottleConfig;
 }
 
 export interface ProtoDecodeResult {

@@ -1,10 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  BarChart3,
   Command,
+  Download,
+  Gauge,
   Globe,
   Layers,
   Moon,
+  PanelBottom,
+  PanelRight,
+  Plus,
   Radio,
   Search,
   ShieldAlert,
@@ -13,37 +19,45 @@ import {
   Sun,
   Terminal,
   Trash2,
+  Upload,
 } from "lucide-react";
-import type { FlowDetail, FlowSummary, ProxyStatus, RuleSet } from "./types";
+import type { FlowDetail, FlowSummary, ProxyStatus, RuleSet, ThrottlePreset } from "./types";
 import {
   bypassSslHost,
   clearFlows,
+  exportHar,
   exportSnippet,
   getFlowDetail,
   getProxyStatus,
   getRules,
+  importHar,
   installRootCa,
   launchProxiedTerminal,
   listFlows,
   replayFlow,
   saveRules,
+  sendCustomRequest,
+  setThrottle,
   setWindowTheme,
   subscribeProxyEvents,
   toggleProxy,
   toggleSystemProxy,
   uninstallRootCa,
 } from "./api";
-import { FlowTable } from "./components/FlowTable";
+import { FlowTable, type ContextActionHandlers } from "./components/FlowTable";
+import { TimelineStrip } from "./components/TimelineStrip";
 import { InspectorPane } from "./components/InspectorPane";
 import { RulesModal } from "./components/RulesModal";
 import { CaModal } from "./components/CaModal";
 import { ComposerModal } from "./components/ComposerModal";
 import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
+import { AiObservatoryModal } from "./components/DataViewers";
 
 type QuickScope =
   | "all"
   | "llm"
   | "mcp"
+  | "graphql"
   | "grpc"
   | "ws"
   | "sse"
@@ -68,11 +82,41 @@ const DEFAULT_RULES: RuleSet = {
   breakpoints: [],
   mocks: [],
   map_remotes: [],
+  rewrites: [],
+  throttle: { preset: "none", latency_ms: 0, jitter_ms: 0, chaos_503_pct: 0 },
 };
+
+function RustbatLogo() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect
+        x="1.5"
+        y="1.5"
+        width="21"
+        height="21"
+        rx="5"
+        fill="var(--bg-rail)"
+        stroke="var(--accent)"
+        strokeWidth="1.6"
+      />
+      <path
+        d="M4.5 14.5L8.2 9.5L10.5 13L12 7L13.5 13L15.8 9.5L19.5 14.5"
+        stroke="var(--accent)"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <circle cx="12" cy="17.2" r="1.4" fill="var(--accent)" />
+    </svg>
+  );
+}
 
 export function App() {
   const [theme, setTheme] = useState<"obsidian" | "lab">(
     () => (localStorage.getItem("rustbat.theme") as "obsidian" | "lab") || "obsidian"
+  );
+  const [dock, setDock] = useState<"bottom" | "right">(
+    () => (localStorage.getItem("rustbat.dock") as "bottom" | "right") || "bottom"
   );
   const [status, setStatus] = useState<ProxyStatus>(DEFAULT_STATUS);
   const [rules, setRules] = useState<RuleSet>(DEFAULT_RULES);
@@ -86,19 +130,31 @@ export function App() {
   const [scope, setScope] = useState<QuickScope>("all");
   const [hostFilter, setHostFilter] = useState<string | null>(null);
   const [procFilter, setProcFilter] = useState<string | null>(null);
+  const [brushRange, setBrushRange] = useState<[number, number] | null>(null);
   const [includeSecrets, setIncludeSecrets] = useState(false);
 
+  const [railWidth, setRailWidth] = useState<number>(() => {
+    const saved = Number(localStorage.getItem("rustbat.railW"));
+    return Number.isFinite(saved) && saved >= 150 ? saved : 206;
+  });
   const [inspectorHeight, setInspectorHeight] = useState<number>(() => {
     const saved = Number(localStorage.getItem("rustbat.inspectorH"));
-    return Number.isFinite(saved) && saved >= 180 ? saved : 310;
+    return Number.isFinite(saved) && saved >= 180 ? saved : 300;
   });
+  const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
+    const saved = Number(localStorage.getItem("rustbat.inspectorW"));
+    return Number.isFinite(saved) && saved >= 320 ? saved : 520;
+  });
+
   const [showRules, setShowRules] = useState(false);
   const [showCa, setShowCa] = useState(false);
-  const [showComposer, setShowComposer] = useState(false);
+  const [composerMode, setComposerMode] = useState<"closed" | "new" | "edit">("closed");
   const [showPalette, setShowPalette] = useState(false);
+  const [showObservatory, setShowObservatory] = useState(false);
   const [toast, setToast] = useState<string>("Ready");
 
   const filterInputRef = useRef<HTMLInputElement | null>(null);
+  const harInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimer = useRef<number | null>(null);
 
   const showToast = useCallback((msg: string) => {
@@ -112,6 +168,10 @@ export function App() {
     localStorage.setItem("rustbat.theme", theme);
     setWindowTheme(theme).catch(() => {});
   }, [theme]);
+
+  useEffect(() => {
+    localStorage.setItem("rustbat.dock", dock);
+  }, [dock]);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -179,7 +239,6 @@ export function App() {
       .catch(() => {});
   }, [diffPinId, includeSecrets]);
 
-  // Process & Domain aggregations for Left Scope Rail
   const processes = useMemo(() => {
     const counts = new Map<string, number>();
     for (const f of flows) {
@@ -202,12 +261,18 @@ export function App() {
     return flows.filter((f) => {
       if (hostFilter && f.host !== hostFilter) return false;
       if (procFilter && f.process?.name !== procFilter) return false;
+      if (brushRange && (f.started_at_ms < brushRange[0] || f.started_at_ms > brushRange[1])) {
+        return false;
+      }
       switch (scope) {
         case "llm":
           if (f.protocol !== "llm") return false;
           break;
         case "mcp":
           if (f.protocol !== "mcp") return false;
+          break;
+        case "graphql":
+          if (f.protocol !== "graphql" && !f.graphql_op) return false;
           break;
         case "grpc":
           if (f.protocol !== "grpc") return false;
@@ -231,7 +296,7 @@ export function App() {
       if (!q) return true;
       const hay = `${f.method} ${f.status ?? ""} ${f.protocol} ${f.host} ${f.path} ${
         f.process?.name ?? ""
-      } ${f.llm?.model ?? ""}`.toLowerCase();
+      } ${f.llm?.model ?? ""} ${f.graphql_op ?? ""}`.toLowerCase();
       return q.split(/\s+/).every((tok) => {
         if (tok.startsWith("proto:")) return f.protocol === tok.slice(6);
         if (tok.startsWith("host:")) return f.host.toLowerCase().includes(tok.slice(5));
@@ -243,18 +308,55 @@ export function App() {
         return hay.includes(tok);
       });
     });
-  }, [flows, hostFilter, procFilter, scope, query]);
+  }, [flows, hostFilter, procFilter, brushRange, scope, query]);
 
-  const handleReplay = useCallback(async () => {
-    if (!selectedId) return;
-    try {
-      const res = await replayFlow({ flowId: selectedId });
-      setSelectedId(res.id);
-      showToast(`Replayed -> ${res.status ?? "ERR"} (${res.duration_ms ?? 0} ms)`);
-    } catch (e) {
-      showToast(`Replay failed: ${String(e)}`);
-    }
-  }, [selectedId, showToast]);
+  const handleReplayById = useCallback(
+    async (id: string) => {
+      try {
+        const res = await replayFlow({ flowId: id });
+        setSelectedId(res.id);
+        showToast(`Replayed -> ${res.status ?? "ERR"} (${res.duration_ms ?? 0} ms)`);
+      } catch (e) {
+        showToast(`Replay failed: ${String(e)}`);
+      }
+    },
+    [showToast]
+  );
+
+  const handleMockFromResponse = useCallback(
+    async (id: string) => {
+      try {
+        const d = await getFlowDetail(id, true);
+        if (!d) return;
+        const next: RuleSet = {
+          ...rules,
+          mocks: [
+            ...rules.mocks,
+            {
+              id: crypto.randomUUID(),
+              enabled: true,
+              name: `mock-${d.summary.host}${d.summary.path.slice(0, 24)}`,
+              match_glob: `${d.summary.url.split("?")[0]}*`,
+              method: d.summary.method,
+              status: d.summary.status ?? 200,
+              headers: d.res_headers.filter(
+                (h) => !["content-length", "content-encoding", "transfer-encoding"].includes(h.name.toLowerCase())
+              ),
+              body: d.res_body_text ?? "",
+              local_file: null,
+              delay_ms: 0,
+            },
+          ],
+        };
+        await saveRules(next);
+        setRules(next);
+        showToast(`Created 1-click mock for ${d.summary.method} ${d.summary.path}`);
+      } catch (e) {
+        showToast(`Mock creation failed: ${String(e)}`);
+      }
+    },
+    [rules, showToast]
+  );
 
   const handleAddBreakpoint = useCallback(
     async (host: string, path: string, method: string) => {
@@ -279,12 +381,78 @@ export function App() {
     [rules, showToast]
   );
 
-  // Global keyboard shortcuts (Linear / Proxyman muscle memory)
+  const handleHarFile = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const count = await importHar(text);
+        await refreshAll();
+        showToast(`Imported ${count} flows from ${file.name}`);
+      } catch (e) {
+        showToast(`HAR import failed: ${String(e)}`);
+      }
+    },
+    [refreshAll, showToast]
+  );
+
+  const handleExportHar = useCallback(async () => {
+    try {
+      const har = await exportHar(includeSecrets);
+      const blob = new Blob([har], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `rustbat-capture-${Date.now()}.har`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast(includeSecrets ? "Exported raw HAR 1.2" : "Exported redacted HAR 1.2");
+    } catch (e) {
+      showToast(`HAR export failed: ${String(e)}`);
+    }
+  }, [includeSecrets, showToast]);
+
+  const tableActions: ContextActionHandlers = useMemo(
+    () => ({
+      onReplay: (id) => handleReplayById(id),
+      onEditReplay: (id) => {
+        setSelectedId(id);
+        setComposerMode("edit");
+      },
+      onMockFromResponse: (id) => handleMockFromResponse(id),
+      onAddBreakpoint: (f) => handleAddBreakpoint(f.host, f.path.split("?")[0] || "*", f.method),
+      onCopyAs: (id, fmt) => {
+        exportSnippet(id, fmt, includeSecrets)
+          .then((s) => navigator.clipboard.writeText(s))
+          .then(() => showToast(`Copied ${fmt.toUpperCase()} snippet`))
+          .catch((e) => showToast(`Copy failed: ${String(e)}`));
+      },
+      onPinDiff: (id) => {
+        setDiffPinId(id);
+        showToast("Pinned flow as Diff baseline");
+      },
+      onFocusHost: (host) => setHostFilter(host),
+      onBypassSsl: (host) =>
+        bypassSslHost(host)
+          .then((next) => {
+            setRules(next);
+            showToast(`Added ${host} to SSL Passthrough`);
+          })
+          .catch((e) => showToast(String(e))),
+    }),
+    [handleReplayById, handleMockFromResponse, handleAddBreakpoint, includeSecrets, showToast]
+  );
+
+  // Global keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setShowPalette((p) => !p);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        setComposerMode("new");
         return;
       }
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -305,8 +473,8 @@ export function App() {
         const i = visibleFlows.findIndex((f) => f.id === selectedId);
         const prev = visibleFlows[Math.max(0, i - 1)];
         if (prev) setSelectedId(prev.id);
-      } else if (e.key === "r") {
-        handleReplay();
+      } else if (e.key === "r" && selectedId) {
+        handleReplayById(selectedId);
       } else if (e.key === "d" && selectedId) {
         setDiffPinId(selectedId);
         showToast("Pinned flow as Diff baseline");
@@ -319,19 +487,17 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [visibleFlows, selectedId, handleReplay, includeSecrets, showToast]);
+  }, [visibleFlows, selectedId, handleReplayById, includeSecrets, showToast]);
 
-  // Horizontal splitter drag
-  const startResize = (e: React.MouseEvent) => {
+  const startRailResize = (e: React.MouseEvent) => {
     e.preventDefault();
-    const startY = e.clientY;
-    const startH = inspectorHeight;
+    const startX = e.clientX;
+    const startW = railWidth;
     const onMove = (ev: MouseEvent) => {
-      const next = Math.max(180, Math.min(window.innerHeight - 220, startH + (startY - ev.clientY)));
-      setInspectorHeight(next);
+      setRailWidth(Math.max(150, Math.min(340, startW + (ev.clientX - startX))));
     };
     const onUp = () => {
-      localStorage.setItem("rustbat.inspectorH", String(inspectorHeight));
+      localStorage.setItem("rustbat.railW", String(railWidth));
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
@@ -339,7 +505,53 @@ export function App() {
     window.addEventListener("mouseup", onUp);
   };
 
+  const startInspectorResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    if (dock === "bottom") {
+      const startY = e.clientY;
+      const startH = inspectorHeight;
+      const onMove = (ev: MouseEvent) => {
+        setInspectorHeight(
+          Math.max(180, Math.min(window.innerHeight - 240, startH + (startY - ev.clientY)))
+        );
+      };
+      const onUp = () => {
+        localStorage.setItem("rustbat.inspectorH", String(inspectorHeight));
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    } else {
+      const startX = e.clientX;
+      const startW = inspectorWidth;
+      const onMove = (ev: MouseEvent) => {
+        setInspectorWidth(
+          Math.max(340, Math.min(window.innerWidth - 460, startW + (startX - ev.clientX)))
+        );
+      };
+      const onUp = () => {
+        localStorage.setItem("rustbat.inspectorW", String(inspectorWidth));
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    }
+  };
+
   const paletteCommands: PaletteCommand[] = [
+    {
+      id: "new-req",
+      label: "New Request Composer",
+      shortcut: "Ctrl+N",
+      run: () => setComposerMode("new"),
+    },
+    {
+      id: "ai-obs",
+      label: "Open AI & MCP Observatory (Tokens, Cache Hit %, Cost)",
+      run: () => setShowObservatory(true),
+    },
     {
       id: "toggle-proxy",
       label: status.listening ? "Stop Proxy Listener" : "Start Proxy Listener",
@@ -358,8 +570,15 @@ export function App() {
       label: "Launch Proxied Terminal (Node / Python / curl)",
       run: () => launchProxiedTerminal().catch((e) => showToast(String(e))),
     },
+    { id: "import-har", label: "Import HAR 1.2 File", run: () => harInputRef.current?.click() },
+    { id: "export-har", label: "Export Capture as HAR 1.2", run: handleExportHar },
     { id: "rules", label: "Open Interception Rules Studio", run: () => setShowRules(true) },
     { id: "ca", label: "Manage Root CA Trust (Zero-UAC)", run: () => setShowCa(true) },
+    {
+      id: "dock",
+      label: dock === "bottom" ? "Dock Inspector Right" : "Dock Inspector Bottom",
+      run: () => setDock((d) => (d === "bottom" ? "right" : "bottom")),
+    },
     {
       id: "theme",
       label: theme === "obsidian" ? "Switch to Lab Light Theme" : "Switch to Obsidian Dark Theme",
@@ -379,14 +598,41 @@ export function App() {
   ];
 
   const llmCount = flows.filter((f) => f.protocol === "llm").length;
+  const gqlCount = flows.filter((f) => f.protocol === "graphql" || Boolean(f.graphql_op)).length;
   const errCount = flows.filter((f) => f.error || (f.status != null && f.status >= 400)).length;
+  const ruleTotal =
+    rules.breakpoints.length +
+    rules.mocks.length +
+    rules.map_remotes.length +
+    (rules.rewrites?.length ?? 0);
+  const activeThrottle = rules.throttle?.preset ?? "none";
 
   return (
-    <div className="shell">
+    <div
+      className="shell"
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={(e) => {
+        e.preventDefault();
+        const f = e.dataTransfer.files?.[0];
+        if (f && f.name.toLowerCase().endsWith(".har")) handleHarFile(f);
+      }}
+    >
+      <input
+        ref={harInputRef}
+        type="file"
+        accept=".har,application/json"
+        style={{ display: "none" }}
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) handleHarFile(f);
+          e.target.value = "";
+        }}
+      />
+
       {/* Top Instrument Toolbar */}
       <header className="toolbar">
         <div className="brand-mark">
-          <span className="brand-dot" />
+          <RustbatLogo />
           <span>Rustbat</span>
         </div>
 
@@ -422,7 +668,7 @@ export function App() {
           }
         >
           <Radio size={12} />
-          <span>System Proxy</span>
+          <span>System</span>
         </button>
 
         <button
@@ -430,7 +676,7 @@ export function App() {
           onClick={() => setShowCa(true)}
         >
           {status.ca_trusted ? <ShieldCheck size={12} /> : <ShieldAlert size={12} />}
-          <span>{status.ca_trusted ? "CA Trusted" : "Trust CA"}</span>
+          <span>{status.ca_trusted ? "CA" : "Trust CA"}</span>
         </button>
 
         <button
@@ -443,7 +689,7 @@ export function App() {
           title="Launch PowerShell pre-wired for Node.js, Python & curl"
         >
           <Terminal size={12} />
-          <span>Terminal</span>
+          <span>Term</span>
         </button>
 
         <div className="filter-wrap">
@@ -458,14 +704,70 @@ export function App() {
           <span className="kbd">/</span>
         </div>
 
+        <label
+          className={`btn${activeThrottle !== "none" ? " btn-warn" : ""}`}
+          style={{ gap: 4, padding: "0 6px" }}
+          title="Network Conditioning & Chaos Fault Injection"
+        >
+          <Gauge size={12} />
+          <select
+            className="inline-select mono"
+            value={activeThrottle}
+            onChange={(e) => {
+              const p = e.target.value as ThrottlePreset;
+              setThrottle(p)
+                .then((next) => {
+                  setRules(next);
+                  showToast(`Network profile: ${p}`);
+                })
+                .catch((err) => showToast(String(err)));
+            }}
+          >
+            <option value="none">No Throttle</option>
+            <option value="fast4g">Fast 4G</option>
+            <option value="slow3g">Slow 3G</option>
+            <option value="high_latency">High Latency</option>
+            <option value="chaos503">Chaos 503</option>
+          </select>
+        </label>
+
+        <button
+          className="btn"
+          onClick={() => setShowObservatory(true)}
+          title="AI & MCP Observatory (Tokens, Cache Hit %, Spend)"
+        >
+          <BarChart3 size={12} />
+          <span>AI Stats</span>
+        </button>
+
+        <button className="btn" onClick={() => setComposerMode("new")} title="New Request (Ctrl+N)">
+          <Plus size={12} />
+        </button>
+
         <button className="btn" onClick={() => setShowRules(true)}>
           <SlidersHorizontal size={12} />
           <span>Rules</span>
-          {rules.breakpoints.length + rules.mocks.length + rules.map_remotes.length > 0 && (
+          {ruleTotal > 0 && (
             <span className="mono" style={{ color: "var(--accent)" }}>
-              {rules.breakpoints.length + rules.mocks.length + rules.map_remotes.length}
+              {ruleTotal}
             </span>
           )}
+        </button>
+
+        <button
+          className="btn btn-ghost btn-icon"
+          onClick={() => harInputRef.current?.click()}
+          title="Import HAR 1.2"
+        >
+          <Upload size={13} />
+        </button>
+
+        <button
+          className="btn btn-ghost btn-icon"
+          onClick={handleExportHar}
+          title="Export HAR 1.2"
+        >
+          <Download size={13} />
         </button>
 
         <button
@@ -481,6 +783,14 @@ export function App() {
           title="Clear flows"
         >
           <Trash2 size={13} />
+        </button>
+
+        <button
+          className="btn btn-ghost btn-icon"
+          onClick={() => setDock((d) => (d === "bottom" ? "right" : "bottom"))}
+          title={dock === "bottom" ? "Dock Inspector Right" : "Dock Inspector Bottom"}
+        >
+          {dock === "bottom" ? <PanelRight size={13} /> : <PanelBottom size={13} />}
         </button>
 
         <button
@@ -508,6 +818,7 @@ export function App() {
               ["all", `All (${flows.length})`],
               ["llm", `LLM (${llmCount})`],
               ["mcp", "MCP"],
+              ["graphql", `GraphQL${gqlCount ? ` (${gqlCount})` : ""}`],
               ["grpc", "gRPC"],
               ["ws", "WebSocket"],
               ["sse", "SSE"],
@@ -549,9 +860,18 @@ export function App() {
         </div>
       </div>
 
-      {/* Main 3-Pane IDE Body */}
+      {/* Interactive Brushable Network Activity Timeline */}
+      <TimelineStrip
+        flows={flows}
+        selectedId={selectedId}
+        brushRange={brushRange}
+        onBrushChange={setBrushRange}
+        onSelectFlow={setSelectedId}
+      />
+
+      {/* Main 3-Pane Resizable IDE Body */}
       <div className="workspace">
-        <aside className="rail">
+        <aside className="rail" style={{ width: railWidth }}>
           <div>
             <div className="rail-section-title">Processes</div>
             <button
@@ -601,15 +921,21 @@ export function App() {
           </div>
         </aside>
 
-        <main className="center-col">
+        <div className="v-resizer" onMouseDown={startRailResize} />
+
+        <main className={`center-col${dock === "right" ? " dock-right" : ""}`}>
           <FlowTable
             flows={visibleFlows}
             selectedId={selectedId}
             diffPinId={diffPinId}
             onSelect={setSelectedId}
+            actions={tableActions}
           />
 
-          <div className="h-resizer" onMouseDown={startResize} />
+          <div
+            className={dock === "bottom" ? "h-resizer" : "v-resizer"}
+            onMouseDown={startInspectorResize}
+          />
 
           <InspectorPane
             detail={detail}
@@ -617,8 +943,9 @@ export function App() {
             dark={theme === "obsidian"}
             includeSecrets={includeSecrets}
             onToggleSecrets={() => setIncludeSecrets((v) => !v)}
-            onReplay={handleReplay}
-            onOpenComposer={() => setShowComposer(true)}
+            onReplay={() => selectedId && handleReplayById(selectedId)}
+            onOpenComposer={() => setComposerMode("edit")}
+            onMockFromResponse={handleMockFromResponse}
             onPinDiff={(id) => {
               setDiffPinId(id);
               showToast("Pinned flow as Diff baseline");
@@ -633,7 +960,8 @@ export function App() {
                 .catch((e) => showToast(String(e)))
             }
             onToast={showToast}
-            height={inspectorHeight}
+            height={dock === "bottom" ? inspectorHeight : undefined}
+            width={dock === "right" ? inspectorWidth : undefined}
           />
         </main>
       </div>
@@ -642,7 +970,7 @@ export function App() {
       <footer className="statusbar">
         <span>{toast}</span>
         <span className="mono">
-          Rustbat 0.1.0 · Ctrl+K Palette · j/k Navigate · / Filter · r Replay · d Diff
+          Rustbat 0.1.0 · Ctrl+K Palette · Ctrl+N Compose · j/k Navigate · Right-click Row Actions
         </span>
       </footer>
 
@@ -689,15 +1017,36 @@ export function App() {
         />
       )}
 
-      {showComposer && (
+      {composerMode !== "closed" && (
         <ComposerModal
-          source={detail}
+          source={composerMode === "edit" ? detail : null}
           onSend={async (args) => {
-            const res = await replayFlow(args);
+            const res = args.flowId
+              ? await replayFlow({
+                  flowId: args.flowId,
+                  method: args.method,
+                  url: args.url,
+                  setHeaders: args.headers,
+                  bodyOverride: args.body,
+                })
+              : await sendCustomRequest({
+                  method: args.method,
+                  url: args.url,
+                  headers: args.headers,
+                  body: args.body,
+                });
             setSelectedId(res.id);
             showToast(`Sent -> ${res.status ?? "ERR"} (${res.duration_ms ?? 0} ms)`);
           }}
-          onClose={() => setShowComposer(false)}
+          onClose={() => setComposerMode("closed")}
+        />
+      )}
+
+      {showObservatory && (
+        <AiObservatoryModal
+          flows={flows}
+          onJumpFlow={(id) => setSelectedId(id)}
+          onClose={() => setShowObservatory(false)}
         />
       )}
 

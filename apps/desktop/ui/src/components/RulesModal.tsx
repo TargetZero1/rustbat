@@ -10,7 +10,14 @@ interface RulesModalProps {
 
 export function RulesModal({ rules, onSave, onClose }: RulesModalProps) {
   const [draft, setDraft] = useState<RuleSet>(() => structuredClone(rules));
-  const [tab, setTab] = useState<"ssl" | "breakpoints" | "mocks" | "map">("ssl");
+  const [tab, setTab] = useState<"ssl" | "breakpoints" | "mocks" | "map" | "rewrites">("ssl");
+  const [rwName, setRwName] = useState("strip-cors");
+  const [rwGlob, setRwGlob] = useState("*");
+  const [rwTarget, setRwTarget] = useState<"request_header" | "response_header" | "response_body">(
+    "response_header"
+  );
+  const [rwKey, setRwKey] = useState("Access-Control-Allow-Origin");
+  const [rwVal, setRwVal] = useState("*");
 
   const [newHost, setNewHost] = useState("");
   const [bpHost, setBpHost] = useState("*");
@@ -60,6 +67,12 @@ export function RulesModal({ rules, onSave, onClose }: RulesModalProps) {
             </button>
             <button className={`tab${tab === "map" ? " active" : ""}`} onClick={() => setTab("map")}>
               Map Remote ({draft.map_remotes.length})
+            </button>
+            <button
+              className={`tab${tab === "rewrites" ? " active" : ""}`}
+              onClick={() => setTab("rewrites")}
+            >
+              Rewrites ({(draft.rewrites ?? []).length})
             </button>
           </div>
         </div>
@@ -398,6 +411,103 @@ export function RulesModal({ rules, onSave, onClose }: RulesModalProps) {
                       commit({
                         ...draft,
                         map_remotes: draft.map_remotes.filter((x) => x.id !== mr.id),
+                      })
+                    }
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              ))}
+            </>
+          )}
+
+          {tab === "rewrites" && (
+            <>
+              <div className="field-row">
+                <input
+                  className="input"
+                  value={rwName}
+                  onChange={(e) => setRwName(e.target.value)}
+                  placeholder="Rule name"
+                />
+                <input
+                  className="input mono"
+                  style={{ flex: 1 }}
+                  value={rwGlob}
+                  onChange={(e) => setRwGlob(e.target.value)}
+                  placeholder="URL glob (*)"
+                />
+                <select
+                  className="select"
+                  value={rwTarget}
+                  onChange={(e) =>
+                    setRwTarget(
+                      e.target.value as "request_header" | "response_header" | "response_body"
+                    )
+                  }
+                >
+                  <option value="request_header">Request Header</option>
+                  <option value="response_header">Response Header</option>
+                  <option value="response_body">Response Body Replace</option>
+                </select>
+              </div>
+              <div className="field-row">
+                <input
+                  className="input mono"
+                  style={{ flex: 1 }}
+                  value={rwKey}
+                  onChange={(e) => setRwKey(e.target.value)}
+                  placeholder="Header name or find text"
+                />
+                <input
+                  className="input mono"
+                  style={{ flex: 1 }}
+                  value={rwVal}
+                  onChange={(e) => setRwVal(e.target.value)}
+                  placeholder="New value (blank deletes header)"
+                />
+                <button
+                  className="btn btn-active"
+                  onClick={() =>
+                    commit({
+                      ...draft,
+                      rewrites: [
+                        ...(draft.rewrites ?? []),
+                        {
+                          id: crypto.randomUUID(),
+                          enabled: true,
+                          name: rwName || "rewrite",
+                          match_glob: rwGlob || "*",
+                          target: rwTarget,
+                          key_or_pattern: rwKey,
+                          value: rwVal === "" ? null : rwVal,
+                        },
+                      ],
+                    })
+                  }
+                >
+                  <Plus size={13} /> Add
+                </button>
+              </div>
+              {(draft.rewrites ?? []).map((r) => (
+                <div
+                  key={r.id}
+                  className="field-row"
+                  style={{
+                    justifyContent: "space-between",
+                    padding: "5px 0",
+                    borderBottom: "1px solid var(--border)",
+                  }}
+                >
+                  <span className="mono">
+                    [{r.target}] {r.match_glob} · {r.key_or_pattern} -&gt; {r.value ?? "(delete)"}
+                  </span>
+                  <button
+                    className="btn btn-ghost btn-icon"
+                    onClick={() =>
+                      commit({
+                        ...draft,
+                        rewrites: (draft.rewrites ?? []).filter((x) => x.id !== r.id),
                       })
                     }
                   >

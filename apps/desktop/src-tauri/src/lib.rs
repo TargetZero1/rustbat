@@ -9,12 +9,12 @@ use parking_lot::Mutex;
 use proxy_ca::CertificateAuthority;
 use proxy_core::{ProxyConfig, ProxyEngine, ProxyHandle, ReplayRequest};
 use proxy_decode::{
-    SnippetFormat, decode_grpc_frames, decode_protobuf_wire, decompress_body, export_snippet,
-    parse_llm_turn, parse_mcp_call,
+    SnippetFormat, decode_grpc_frames, decode_protobuf_wire, decompress_body, export_har,
+    export_snippet, import_har, parse_graphql, parse_llm_turn, parse_mcp_call,
 };
 use proxy_model::{
     BreakpointResolution, FlowDetail, FlowSummary, HeaderEntry, RedactionConfig, RuleSet, SslMode,
-    StreamFrame,
+    StreamFrame, ThrottleConfig, ThrottlePreset,
 };
 use proxy_store::{DEFAULT_PREVIEW_LIMIT, FlowStore};
 use serde::Serialize;
@@ -120,14 +120,9 @@ fn cmd_toggle_system_proxy(
         let port = *state.listen_port.lock();
         enable_system_proxy(port, &state.sentinel_path).map_err(|e| e.to_string())?;
         state.system_proxy_enabled.store(true, Ordering::SeqCst);
-        // Arm out-of-process watchdog using sibling rustbat.exe CLI if present.
-        if let Ok(cur_exe) = std::env::current_exe()
-            && let Some(dir) = cur_exe.parent()
-        {
-            let cli = dir.join("rustbat.exe");
-            if cli.exists() {
-                let _ = spawn_watchdog(&cli, &state.sentinel_path);
-            }
+        // Arm self-contained out-of-process watchdog (works even for standalone Portable exe).
+        if let Ok(cur_exe) = std::env::current_exe() {
+            let _ = spawn_watchdog(&cur_exe, &state.sentinel_path);
         }
     } else {
         disable_system_proxy(&state.sentinel_path).map_err(|e| e.to_string())?;
@@ -369,6 +364,98 @@ fn cmd_clear_flows(state: State<'_, Arc<AppState>>) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn cmd_send_custom_request(
+    state: State<'_, Arc<AppState>>,
+    method: String,
+    url: String,
+    headers: Vec<HeaderEntry>,
+    body: String,
+) -> Result<FlowSummary, String> {
+    state
+        .engine
+        .send_custom_request(method, url, headers, body)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_get_graphql(
+    state: State<'_, Arc<AppState>>,
+    flow_id: String,
+) -> Result<Option<Value>, String> {
+    let Some(detail) = state
+        .engine
+        .store
+        .get_flow_detail(&flow_id, &RedactionConfig::default(), 256 * 1024)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    Ok(parse_graphql(
+        &detail.summary.path,
+        detail.req_body_text.as_deref(),
+        detail.res_body_text.as_deref(),
+    )
+    .and_then(|g| serde_json::to_value(g).ok()))
+}
+
+#[tauri::command]
+fn cmd_set_throttle(
+    state: State<'_, Arc<AppState>>,
+    preset: ThrottlePreset,
+) -> Result<RuleSet, String> {
+    let mut rules = state.engine.rules.read().clone();
+    rules.throttle = ThrottleConfig::from_preset(preset);
+    state
+        .engine
+        .update_rules(rules.clone())
+        .map_err(|e| e.to_string())?;
+    Ok(rules)
+}
+
+#[tauri::command]
+fn cmd_import_har(
+    state: State<'_, Arc<AppState>>,
+    har_json: String,
+) -> Result<usize, String> {
+    let base_seq = state.engine.store.next_seq();
+    let imported = import_har(&har_json, base_seq)?;
+    let count = imported.len();
+    for (detail, req_raw, res_raw) in imported {
+        let _ = state.engine.store.next_seq();
+        state
+            .engine
+            .store
+            .upsert_flow(&detail, Some(&req_raw), Some(&res_raw))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(count)
+}
+
+#[tauri::command]
+fn cmd_export_har(
+    state: State<'_, Arc<AppState>>,
+    include_secrets: bool,
+    limit: Option<usize>,
+) -> Result<String, String> {
+    let cfg = RedactionConfig {
+        enabled: !include_secrets,
+    };
+    let summaries = state
+        .engine
+        .store
+        .list_flows(None, None, limit.unwrap_or(200).min(1000), 0)
+        .map_err(|e| e.to_string())?;
+    let mut details = Vec::with_capacity(summaries.len());
+    for s in summaries {
+        if let Ok(Some(d)) = state.engine.store.get_flow_detail(&s.id, &cfg, 256 * 1024) {
+            details.push(d);
+        }
+    }
+    serde_json::to_string_pretty(&export_har(&details, include_secrets)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn cmd_set_window_theme(window: tauri::Window, dark: bool) -> Result<(), String> {
     let theme = if dark { Theme::Dark } else { Theme::Light };
     window.set_theme(Some(theme)).map_err(|e| e.to_string())
@@ -495,6 +582,11 @@ pub fn run() {
             cmd_save_rules,
             cmd_bypass_ssl_host,
             cmd_clear_flows,
+            cmd_send_custom_request,
+            cmd_get_graphql,
+            cmd_set_throttle,
+            cmd_import_har,
+            cmd_export_har,
             cmd_set_window_theme,
         ])
         .run(tauri::generate_context!())

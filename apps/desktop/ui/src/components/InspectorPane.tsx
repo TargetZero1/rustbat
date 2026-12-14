@@ -7,11 +7,13 @@ import {
   Play,
   RefreshCw,
   ShieldOff,
+  Wand2,
   XCircle,
 } from "lucide-react";
 import type {
   AiInspection,
   FlowDetail,
+  GraphQlView,
   ProtoDecodeResult,
   StreamFrame,
 } from "../types";
@@ -19,13 +21,16 @@ import {
   decodeProtobuf,
   exportSnippet,
   getAiInspection,
+  getGraphQl,
   getStreamFrames,
   resolveBreakpoint,
 } from "../api";
 import { CodePane, DiffPane } from "./CodePane";
+import { HexDumpView, JsonTreeView } from "./DataViewers";
 import { formatBytes, formatMs } from "./FlowTable";
 
-type InspectorTab = "overview" | "headers" | "body" | "ai" | "frames" | "diff";
+type InspectorTab = "overview" | "headers" | "body" | "ai" | "graphql" | "frames" | "diff";
+type BodyMode = "code" | "tree" | "hex";
 
 interface InspectorPaneProps {
   detail: FlowDetail | null;
@@ -35,11 +40,13 @@ interface InspectorPaneProps {
   onToggleSecrets: () => void;
   onReplay: () => void;
   onOpenComposer: () => void;
+  onMockFromResponse: (id: string) => void;
   onPinDiff: (id: string) => void;
   onAddBreakpoint: (host: string, path: string, method: string) => void;
   onBypassSsl: (host: string) => void;
   onToast: (msg: string) => void;
-  height: number;
+  height?: number;
+  width?: number;
 }
 
 export function InspectorPane({
@@ -50,24 +57,30 @@ export function InspectorPane({
   onToggleSecrets,
   onReplay,
   onOpenComposer,
+  onMockFromResponse,
   onPinDiff,
   onAddBreakpoint,
   onBypassSsl,
   onToast,
   height,
+  width,
 }: InspectorPaneProps) {
   const [tab, setTab] = useState<InspectorTab>("body");
+  const [bodyMode, setBodyMode] = useState<BodyMode>("code");
   const [ai, setAi] = useState<AiInspection | null>(null);
+  const [gql, setGql] = useState<GraphQlView | null>(null);
   const [frames, setFrames] = useState<StreamFrame[]>([]);
   const [protoRes, setProtoRes] = useState<ProtoDecodeResult | null>(null);
   const [bpBody, setBpBody] = useState("");
   const [bpStatus, setBpStatus] = useState("200");
 
   const flowId = detail?.summary.id ?? null;
+  const boxStyle = width != null ? { width } : { height };
 
   useEffect(() => {
     setProtoRes(null);
     setAi(null);
+    setGql(null);
     setFrames([]);
     if (!detail) return;
     if (detail.summary.state === "paused") {
@@ -83,6 +96,11 @@ export function InspectorPane({
         .then(setAi)
         .catch(() => setAi(null));
     }
+    if (detail.summary.protocol === "graphql" || detail.summary.graphql_op) {
+      getGraphQl(detail.summary.id)
+        .then(setGql)
+        .catch(() => setGql(null));
+    }
     if (
       detail.stream_frames_count > 0 ||
       detail.summary.protocol === "websocket" ||
@@ -96,13 +114,13 @@ export function InspectorPane({
 
   if (!detail) {
     return (
-      <div className="inspector" style={{ height }}>
+      <div className="inspector" style={boxStyle}>
         <div className="empty-state">
           <div>Select a flow to inspect headers, decoded bodies, LLM turns, or timing.</div>
           <div style={{ fontSize: "11px" }}>
             Shortcuts: <span className="kbd">j</span>/<span className="kbd">k</span> navigate ·{" "}
             <span className="kbd">/</span> filter · <span className="kbd">Ctrl+K</span> palette ·{" "}
-            <span className="kbd">r</span> replay · <span className="kbd">c</span> copy cURL
+            <span className="kbd">Ctrl+N</span> compose · <span className="kbd">r</span> replay
           </div>
         </div>
       </div>
@@ -111,6 +129,10 @@ export function InspectorPane({
 
   const s = detail.summary;
   const isAi = s.protocol === "llm" || s.protocol === "mcp";
+  const isGql = s.protocol === "graphql" || Boolean(s.graphql_op);
+  const isImageRes =
+    Boolean(detail.res_body_b64) &&
+    Boolean(s.content_type?.toLowerCase().startsWith("image/"));
   const hasFrames =
     detail.stream_frames_count > 0 || s.protocol === "websocket" || s.protocol === "sse";
 
@@ -149,7 +171,7 @@ export function InspectorPane({
   };
 
   return (
-    <div className="inspector" style={{ height }}>
+    <div className="inspector" style={boxStyle}>
       {s.state === "paused" && (
         <div className="bp-banner">
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -222,6 +244,14 @@ export function InspectorPane({
               {s.protocol === "mcp" ? "MCP Call" : "LLM Turn"}
             </button>
           )}
+          {isGql && (
+            <button
+              className={`tab${tab === "graphql" ? " active" : ""}`}
+              onClick={() => setTab("graphql")}
+            >
+              GraphQL
+            </button>
+          )}
           {hasFrames && (
             <button
               className={`tab${tab === "frames" ? " active" : ""}`}
@@ -254,6 +284,13 @@ export function InspectorPane({
           </button>
           <button
             className="btn btn-ghost"
+            onClick={() => onMockFromResponse(s.id)}
+            title="Create local mock rule from this response"
+          >
+            <Wand2 size={12} /> Mock
+          </button>
+          <button
+            className="btn btn-ghost"
             onClick={() => onPinDiff(s.id)}
             title="Pin this flow as Diff baseline (d)"
           >
@@ -275,10 +312,34 @@ export function InspectorPane({
             <div className="split-half">
               <div className="half-header">
                 <span>Request Body</span>
-                <span className="mono">{formatBytes(detail.req_body_size)}</span>
+                <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                  {(["code", "tree", "hex"] as BodyMode[]).map((m) => (
+                    <button
+                      key={m}
+                      className={`chip${bodyMode === m ? " active" : ""}`}
+                      style={{ height: 18, fontSize: 10, padding: "0 5px", textTransform: "uppercase" }}
+                      onClick={() => setBodyMode(m)}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                  <span className="mono" style={{ marginLeft: 4 }}>
+                    {formatBytes(detail.req_body_size)}
+                  </span>
+                </div>
               </div>
               {s.state === "paused" && s.paused_phase === "request" ? (
                 <CodePane value={bpBody} dark={dark} readOnly={false} onChange={setBpBody} />
+              ) : bodyMode === "tree" ? (
+                <JsonTreeView
+                  raw={detail.req_body_text ?? ""}
+                  onCopyPath={(p) => {
+                    navigator.clipboard.writeText(p).catch(() => {});
+                    onToast(`Copied JSONPath: ${p}`);
+                  }}
+                />
+              ) : bodyMode === "hex" ? (
+                <HexDumpView text={detail.req_body_text} b64={detail.req_body_b64} />
               ) : (
                 <CodePane
                   value={
@@ -292,8 +353,7 @@ export function InspectorPane({
             <div className="split-half">
               <div className="half-header">
                 <span>
-                  Response Body{" "}
-                  {detail.res_body_truncated ? "(preview truncated)" : ""}
+                  Response Body {detail.res_body_truncated ? "(preview truncated)" : ""}
                 </span>
                 <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
                   {(s.protocol === "grpc" || detail.res_body_b64) && (
@@ -312,6 +372,24 @@ export function InspectorPane({
                 <CodePane value={bpBody} dark={dark} readOnly={false} onChange={setBpBody} />
               ) : protoRes ? (
                 <CodePane value={JSON.stringify(protoRes, null, 2)} dark={dark} />
+              ) : isImageRes && detail.res_body_b64 ? (
+                <div className="empty-state">
+                  <img
+                    src={`data:${s.content_type};base64,${detail.res_body_b64}`}
+                    alt="Response media preview"
+                    style={{ maxWidth: "100%", maxHeight: "220px", border: "1px solid var(--border)" }}
+                  />
+                </div>
+              ) : bodyMode === "tree" ? (
+                <JsonTreeView
+                  raw={detail.res_body_text ?? ""}
+                  onCopyPath={(p) => {
+                    navigator.clipboard.writeText(p).catch(() => {});
+                    onToast(`Copied JSONPath: ${p}`);
+                  }}
+                />
+              ) : bodyMode === "hex" ? (
+                <HexDumpView text={detail.res_body_text} b64={detail.res_body_b64} />
               ) : (
                 <CodePane
                   value={
@@ -322,6 +400,45 @@ export function InspectorPane({
                 />
               )}
             </div>
+          </div>
+        )}
+
+        {tab === "graphql" && (
+          <div className="llm-wrap selectable">
+            {gql ? (
+              <>
+                <div className="llm-metrics">
+                  <div className="metric-pair">
+                    <span className="metric-k">Operation</span>
+                    <span className="metric-v mono">
+                      {gql.operation_type} {gql.operation_name ?? "(anonymous)"}
+                    </span>
+                  </div>
+                </div>
+                <div className="turn-block">
+                  <div className="turn-head">Query</div>
+                  <div className="turn-content mono">{gql.query}</div>
+                </div>
+                {gql.variables != null && (
+                  <div className="turn-block">
+                    <div className="turn-head">Variables</div>
+                    <div className="turn-content mono">
+                      {JSON.stringify(gql.variables, null, 2)}
+                    </div>
+                  </div>
+                )}
+                {gql.errors != null && (
+                  <div className="turn-block">
+                    <div className="turn-head" style={{ color: "var(--err)" }}>
+                      GraphQL Errors
+                    </div>
+                    <div className="turn-content mono">{JSON.stringify(gql.errors, null, 2)}</div>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="empty-state">No GraphQL operation parsed for this flow.</div>
+            )}
           </div>
         )}
 
@@ -374,6 +491,10 @@ export function InspectorPane({
               <div className="metric-pair">
                 <span className="metric-k">HTTP</span>
                 <span className="metric-v mono">{detail.http_version}</span>
+              </div>
+              <div className="metric-pair">
+                <span className="metric-k">DNS Lookup</span>
+                <span className="metric-v mono">{formatMs(detail.timing.dns_ms)}</span>
               </div>
               <div className="metric-pair">
                 <span className="metric-k">TCP Connect</span>
