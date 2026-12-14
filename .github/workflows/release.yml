@@ -1,0 +1,61 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/desktop/ui/package-lock.json
+
+      - name: Install tauri-cli v2.13.0
+        shell: pwsh
+        run: |
+          $url = "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.0/cargo-tauri-x86_64-pc-windows-msvc.zip"
+          Invoke-WebRequest -Uri $url -OutFile "$env:TEMP\tauri-cli.zip"
+          Expand-Archive -Path "$env:TEMP\tauri-cli.zip" -DestinationPath "$env:USERPROFILE\.cargo\bin" -Force
+
+      - name: Build UI
+        run: |
+          npm --prefix apps/desktop/ui ci
+          npm --prefix apps/desktop/ui run build
+
+      - name: Build CLI + Desktop Installers
+        shell: pwsh
+        env:
+          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/rustbat"
+        run: |
+          cargo build --release -p rustbat-cli
+          Set-Location apps/desktop/src-tauri
+          cargo tauri build
+
+      - name: Stage release artifacts & SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          Copy-Item target/release/rustbat.exe release/rustbat.exe
+          Copy-Item target/release/rustbat-desktop.exe release/Rustbat-Portable.exe
+          Copy-Item target/release/bundle/nsis/*-setup.exe release/
+          Copy-Item target/release/bundle/msi/*.msi release/
+          Get-ChildItem release -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          } | Set-Content -Encoding Ascii release/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          generate_release_notes: true
