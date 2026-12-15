@@ -31,7 +31,7 @@ http-body = "1.0"
 http-body-util = "0.1"
 hyper = { version = "1.6", features = ["full"] }
 hyper-util = { version = "0.1", features = ["full"] }
-tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 
 # TLS & Certificates (ring avoids CMake/NASM build requirements on Windows)
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
