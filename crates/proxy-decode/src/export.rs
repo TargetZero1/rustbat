@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use proxy_model::{FlowDetail, RedactionConfig, redact_headers, redact_text};
+use proxy_model::{FlowDetail, RedactionConfig, redact_headers, redact_text, redact_url};
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +56,10 @@ pub fn export_snippet(flow: &FlowDetail, format: SnippetFormat, include_secrets:
                 ));
             }
             if !body.is_empty() {
-                out.push_str(&format!(" \\\n  --data-raw '{}'", body.replace('\'', "'\\''")));
+                out.push_str(&format!(
+                    " \\\n  --data-raw '{}'",
+                    body.replace('\'', "'\\''")
+                ));
             }
             out
         }
@@ -124,12 +127,13 @@ pub fn export_har(flows: &[FlowDetail], include_secrets: bool) -> Value {
             let res_h = redact_headers(&f.res_headers, &cfg);
             let req_body = f.req_body_text.as_deref().map(|b| redact_text(b, &cfg));
             let res_body = f.res_body_text.as_deref().map(|b| redact_text(b, &cfg));
+            let safe_url = redact_url(&f.summary.url, &cfg);
             json!({
                 "startedDateTime": chrono_iso(f.summary.started_at_ms),
                 "time": f.summary.duration_ms.unwrap_or(0.0),
                 "request": {
                     "method": f.summary.method,
-                    "url": f.summary.url,
+                    "url": safe_url,
                     "httpVersion": f.http_version,
                     "headers": req_h.iter().map(|h| json!({"name": h.name, "value": h.value})).collect::<Vec<_>>(),
                     "queryString": [],
@@ -174,16 +178,17 @@ pub fn export_har(flows: &[FlowDetail], include_secrets: bool) -> Value {
 }
 
 fn chrono_iso(ms: i64) -> String {
-    let secs = ms / 1000;
-    let nanos = ((ms % 1000).unsigned_abs() as u32) * 1_000_000;
-    format!("{secs}.{nanos:09}Z")
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_string())
 }
 
 pub type ImportedHarEntry = (FlowDetail, Vec<u8>, Vec<u8>);
 
 /// Parse a HAR 1.2 JSON document into `FlowDetail` entries for local inspection & diffing.
 pub fn import_har(raw_json: &str, start_seq: u64) -> Result<Vec<ImportedHarEntry>, String> {
-    let root: Value = serde_json::from_str(raw_json).map_err(|e| format!("invalid HAR JSON: {e}"))?;
+    let root: Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("invalid HAR JSON: {e}"))?;
     let entries = root
         .pointer("/log/entries")
         .and_then(Value::as_array)
@@ -350,17 +355,36 @@ pub fn import_har(raw_json: &str, start_seq: u64) -> Result<Vec<ImportedHarEntry
 }
 
 fn split_url_simple(u: &str) -> (String, String, String) {
+    if let Ok(parsed) = url::Url::parse(u) {
+        let scheme = parsed.scheme().to_string();
+        let host = parsed.host_str().unwrap_or("unknown").to_string();
+        let path = match parsed.query() {
+            Some(q) => format!("{}?{q}", parsed.path()),
+            None => parsed.path().to_string(),
+        };
+        return (scheme, host, path);
+    }
     let (scheme, rest) = u.split_once("://").unwrap_or(("https", u));
     let (host_port, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    let host = host_port.split(':').next().unwrap_or(host_port);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .find(']')
+            .map(|end| &host_port[..=end])
+            .unwrap_or(host_port)
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
     (scheme.to_string(), host.to_string(), path.to_string())
 }
 
 fn parse_iso_ms(s: &str) -> Option<i64> {
-    // Handles Unix-sec strings emitted by export_har or RFC3339 timestamps.
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.timestamp_millis());
+    }
+    // Legacy Unix-sec fallback
     if let Some((secs, _)) = s.split_once('.')
         && let Ok(sec_num) = secs.parse::<i64>()
     {

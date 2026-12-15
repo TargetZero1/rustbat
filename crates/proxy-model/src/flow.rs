@@ -213,11 +213,27 @@ impl FlowDetail {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ProxyEvent {
-    FlowStarted { summary: FlowSummary },
-    FlowUpdated { summary: FlowSummary },
-    FlowPaused { id: String, phase: BreakpointPhase },
-    StreamFrameAdded { flow_id: String, frame: StreamFrame },
-    FlowCompleted { summary: FlowSummary },
-    ProxyStateChanged { listening: bool, port: u16, system_proxy: bool },
+    FlowStarted {
+        summary: FlowSummary,
+    },
+    FlowUpdated {
+        summary: FlowSummary,
+    },
+    FlowPaused {
+        id: String,
+        phase: BreakpointPhase,
+    },
+    StreamFrameAdded {
+        flow_id: String,
+        frame: StreamFrame,
+    },
+    FlowCompleted {
+        summary: FlowSummary,
+    },
+    ProxyStateChanged {
+        listening: bool,
+        port: u16,
+        system_proxy: bool,
+    },
     RulesChanged,
 }

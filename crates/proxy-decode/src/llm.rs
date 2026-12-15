@@ -54,9 +54,7 @@ pub fn detect_protocol(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    if header_val(req_headers, "upgrade")
-        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
-    {
+    if header_val(req_headers, "upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket")) {
         return Protocol::WebSocket;
     }
     if ct_req.starts_with("application/grpc") || ct_res.starts_with("application/grpc") {
@@ -189,7 +187,9 @@ pub fn parse_llm_turn(
     let mut stop_reason = None;
 
     if let Some(res_text) = res_body {
-        if res_text.contains("data:") {
+        let is_sse = serde_json::from_str::<Value>(res_text).is_err()
+            && res_text.lines().any(|l| l.starts_with("data:"));
+        if is_sse {
             // Streaming SSE response
             for (event_name, data) in iter_sse_events(res_text) {
                 if data == "[DONE]" {
@@ -226,13 +226,12 @@ pub fn parse_llm_turn(
                                 for tc in tcs {
                                     let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0)
                                         as usize;
-                                    let entry = tool_calls_map.entry(idx).or_insert_with(|| {
-                                        LlmToolCall {
+                                    let entry =
+                                        tool_calls_map.entry(idx).or_insert_with(|| LlmToolCall {
                                             id: String::new(),
                                             name: String::new(),
                                             arguments: String::new(),
-                                        }
-                                    });
+                                        });
                                     if let Some(id) = tc.get("id").and_then(Value::as_str) {
                                         entry.id = id.to_string();
                                     }
@@ -269,10 +268,8 @@ pub fn parse_llm_turn(
                         if val.pointer("/item/type").and_then(Value::as_str)
                             == Some("function_call")
                         {
-                            let idx = val
-                                .get("output_index")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0) as usize;
+                            let idx = val.get("output_index").and_then(Value::as_u64).unwrap_or(0)
+                                as usize;
                             tool_calls_map.insert(
                                 idx,
                                 LlmToolCall {
@@ -292,10 +289,8 @@ pub fn parse_llm_turn(
                         }
                     }
                     "response.function_call_arguments.delta" => {
-                        let idx = val
-                            .get("output_index")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0) as usize;
+                        let idx =
+                            val.get("output_index").and_then(Value::as_u64).unwrap_or(0) as usize;
                         if let Some(d) = val.get("delta").and_then(Value::as_str) {
                             tool_calls_map
                                 .entry(idx)
@@ -590,7 +585,10 @@ fn extract_gemini_model(path: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-fn extract_request_messages(req: Option<&Value>, provider: &str) -> (Option<String>, Vec<LlmMessage>) {
+fn extract_request_messages(
+    req: Option<&Value>,
+    provider: &str,
+) -> (Option<String>, Vec<LlmMessage>) {
     let Some(v) = req else {
         return (None, Vec::new());
     };
@@ -682,10 +680,7 @@ fn extract_gemini_candidates(
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string(),
-                            arguments: fc
-                                .get("args")
-                                .map(|a| a.to_string())
-                                .unwrap_or_default(),
+                            arguments: fc.get("args").map(|a| a.to_string()).unwrap_or_default(),
                         },
                     );
                 }
@@ -756,7 +751,11 @@ fn estimate_cost_usd(
         (0.8, 4.0)
     } else if m.contains("gpt-4o-mini") || m.contains("mini") || m.contains("flash") {
         (0.15, 0.60)
-    } else if m.contains("gpt-5") || m.contains("gpt-4") || m.contains("gemini-2.5-pro") || m.contains("gemini-3") {
+    } else if m.contains("gpt-5")
+        || m.contains("gpt-4")
+        || m.contains("gemini-2.5-pro")
+        || m.contains("gemini-3")
+    {
         (2.5, 10.0)
     } else {
         return None;
@@ -765,8 +764,8 @@ fn estimate_cost_usd(
     let cached_tok = cached.unwrap_or(0).min(input.unwrap_or(0)) as f64;
     let uncached_in = (in_tok - cached_tok).max(0.0);
     let out_tok = (output.unwrap_or(0) + reasoning.unwrap_or(0)) as f64;
-    let usd = (uncached_in * in_rate + cached_tok * (in_rate * 0.1) + out_tok * out_rate)
-        / 1_000_000.0;
+    let usd =
+        (uncached_in * in_rate + cached_tok * (in_rate * 0.1) + out_tok * out_rate) / 1_000_000.0;
     Some((usd * 100_000.0).round() / 100_000.0)
 }
 

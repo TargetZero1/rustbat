@@ -7,5 +7,8 @@ pub mod rules;
 
 pub use filter::{FlowQuery, parse_query};
 pub use flow::*;
-pub use redact::{RedactionConfig, redact_headers, redact_json_value, redact_text, redact_value};
+pub use redact::{
+    RedactionConfig, is_already_redacted, redact_headers, redact_json_value, redact_text,
+    redact_url, redact_value,
+};
 pub use rules::*;

@@ -27,6 +27,8 @@ export function RulesModal({ rules, onSave, onClose }: RulesModalProps) {
   const [mockName, setMockName] = useState("local-mock");
   const [mockGlob, setMockGlob] = useState("*/api/*");
   const [mockStatus, setMockStatus] = useState("200");
+  const [mockDelay, setMockDelay] = useState("0");
+  const [mockLocalFile, setMockLocalFile] = useState("");
   const [mockBody, setMockBody] = useState('{"mocked": true}');
 
   const [mapName, setMapName] = useState("prod-to-local");
@@ -271,8 +273,23 @@ export function RulesModal({ rules, onSave, onClose }: RulesModalProps) {
                   style={{ width: 68 }}
                   value={mockStatus}
                   onChange={(e) => setMockStatus(e.target.value)}
+                  title="HTTP status code"
+                />
+                <input
+                  className="input mono"
+                  style={{ width: 78 }}
+                  value={mockDelay}
+                  onChange={(e) => setMockDelay(e.target.value)}
+                  placeholder="Delay ms"
+                  title="Artificial delay (ms)"
                 />
               </div>
+              <input
+                className="input mono"
+                value={mockLocalFile}
+                onChange={(e) => setMockLocalFile(e.target.value)}
+                placeholder="Optional Map Local file path (e.g. C:\mocks\response.json — overrides inline body)"
+              />
               <textarea
                 className="textarea mono"
                 value={mockBody}
@@ -294,9 +311,9 @@ export function RulesModal({ rules, onSave, onClose }: RulesModalProps) {
                           method: null,
                           status: Number(mockStatus) || 200,
                           headers: [{ name: "content-type", value: "application/json" }],
-                          body: mockBody,
-                          local_file: null,
-                          delay_ms: 0,
+                          body: mockLocalFile.trim() ? null : mockBody,
+                          local_file: mockLocalFile.trim() || null,
+                          delay_ms: Math.max(0, Number(mockDelay) || 0),
                         },
                       ],
                     })
@@ -402,9 +419,23 @@ export function RulesModal({ rules, onSave, onClose }: RulesModalProps) {
                     borderBottom: "1px solid var(--border)",
                   }}
                 >
-                  <span className="mono">
-                    {mr.match_glob} -&gt; {mr.target_base}
-                  </span>
+                  <label className="field-row" style={{ cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={mr.enabled}
+                      onChange={() =>
+                        commit({
+                          ...draft,
+                          map_remotes: draft.map_remotes.map((x) =>
+                            x.id === mr.id ? { ...x, enabled: !x.enabled } : x
+                          ),
+                        })
+                      }
+                    />
+                    <span className="mono">
+                      {mr.match_glob} -&gt; {mr.target_base}
+                    </span>
+                  </label>
                   <button
                     className="btn btn-ghost btn-icon"
                     onClick={() =>
@@ -468,7 +499,10 @@ export function RulesModal({ rules, onSave, onClose }: RulesModalProps) {
                 />
                 <button
                   className="btn btn-active"
-                  onClick={() =>
+                  disabled={!rwKey.trim()}
+                  onClick={() => {
+                    const keyPat = rwKey.trim();
+                    if (!keyPat) return;
                     commit({
                       ...draft,
                       rewrites: [
@@ -479,12 +513,12 @@ export function RulesModal({ rules, onSave, onClose }: RulesModalProps) {
                           name: rwName || "rewrite",
                           match_glob: rwGlob || "*",
                           target: rwTarget,
-                          key_or_pattern: rwKey,
+                          key_or_pattern: keyPat,
                           value: rwVal === "" ? null : rwVal,
                         },
                       ],
-                    })
-                  }
+                    });
+                  }}
                 >
                   <Plus size={13} /> Add
                 </button>
@@ -499,9 +533,23 @@ export function RulesModal({ rules, onSave, onClose }: RulesModalProps) {
                     borderBottom: "1px solid var(--border)",
                   }}
                 >
-                  <span className="mono">
-                    [{r.target}] {r.match_glob} · {r.key_or_pattern} -&gt; {r.value ?? "(delete)"}
-                  </span>
+                  <label className="field-row" style={{ cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={r.enabled}
+                      onChange={() =>
+                        commit({
+                          ...draft,
+                          rewrites: (draft.rewrites ?? []).map((x) =>
+                            x.id === r.id ? { ...x, enabled: !x.enabled } : x
+                          ),
+                        })
+                      }
+                    />
+                    <span className="mono">
+                      [{r.target}] {r.match_glob} · {r.key_or_pattern} -&gt; {r.value ?? "(delete)"}
+                    </span>
+                  </label>
                   <button
                     className="btn btn-ghost btn-icon"
                     onClick={() =>

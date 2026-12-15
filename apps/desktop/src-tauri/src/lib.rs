@@ -50,8 +50,7 @@ struct StatusResponse {
 
 impl AppState {
     fn status(&self) -> StatusResponse {
-        let ca_trusted =
-            is_root_ca_installed(self.engine.ca.ca_der().as_ref()).unwrap_or(false);
+        let ca_trusted = is_root_ca_installed(self.engine.ca.ca_der().as_ref()).unwrap_or(false);
         StatusResponse {
             listening: self.engine.is_listening(),
             port: *self.listen_port.lock(),
@@ -91,21 +90,18 @@ async fn cmd_toggle_proxy(
     if let Some(h) = existing {
         h.stop();
         state.restore_proxy_if_active();
+        // Give the listener task a moment to drop the socket & clear listening flag.
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         return Ok(state.status());
     }
 
     let addr: SocketAddr = format!("127.0.0.1:{port}")
         .parse()
         .map_err(|e| format!("invalid port: {e}"))?;
-    let engine = ProxyEngine::new(
-        ProxyConfig {
-            listen_addr: addr,
-            ..Default::default()
-        },
-        Arc::clone(&state.engine.ca),
-        Arc::clone(&state.engine.store),
-    );
-    let h = engine.start().await.map_err(|e| e.to_string())?;
+    let h = Arc::clone(&state.engine)
+        .start_on(addr)
+        .await
+        .map_err(|e| e.to_string())?;
     *state.listen_port.lock() = h.local_addr.port();
     *state.handle.lock() = Some(h);
     Ok(state.status())
@@ -139,8 +135,7 @@ fn cmd_install_ca(state: State<'_, Arc<AppState>>) -> Result<StatusResponse, Str
 
 #[tauri::command]
 fn cmd_uninstall_ca(state: State<'_, Arc<AppState>>) -> Result<StatusResponse, String> {
-    uninstall_root_ca_current_user(state.engine.ca.ca_der().as_ref())
-        .map_err(|e| e.to_string())?;
+    uninstall_root_ca_current_user(state.engine.ca.ca_der().as_ref()).map_err(|e| e.to_string())?;
     Ok(state.status())
 }
 
@@ -191,11 +186,15 @@ fn cmd_get_flow_detail(
 fn cmd_get_ai_inspection(
     state: State<'_, Arc<AppState>>,
     flow_id: String,
+    include_secrets: Option<bool>,
 ) -> Result<Option<Value>, String> {
+    let redaction = RedactionConfig {
+        enabled: !include_secrets.unwrap_or(false),
+    };
     let Some(detail) = state
         .engine
         .store
-        .get_flow_detail(&flow_id, &RedactionConfig::default(), 512 * 1024)
+        .get_flow_detail(&flow_id, &redaction, 512 * 1024)
         .map_err(|e| e.to_string())?
     else {
         return Ok(None);
@@ -271,7 +270,11 @@ fn cmd_export_snippet(
     let detail = state
         .engine
         .store
-        .get_flow_detail(&flow_id, &RedactionConfig { enabled: false }, DEFAULT_PREVIEW_LIMIT)
+        .get_flow_detail(
+            &flow_id,
+            &RedactionConfig { enabled: false },
+            DEFAULT_PREVIEW_LIMIT,
+        )
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("flow {flow_id} not found"))?;
     Ok(export_snippet(&detail, fmt, include_secrets))
@@ -336,19 +339,24 @@ fn cmd_save_rules(state: State<'_, Arc<AppState>>, rules: RuleSet) -> Result<(),
 }
 
 #[tauri::command]
-fn cmd_bypass_ssl_host(
-    state: State<'_, Arc<AppState>>,
-    host: String,
-) -> Result<RuleSet, String> {
+fn cmd_bypass_ssl_host(state: State<'_, Arc<AppState>>, host: String) -> Result<RuleSet, String> {
     let mut rules = state.engine.rules.read().clone();
     match rules.ssl.mode {
         SslMode::Denylist => {
-            if !rules.ssl.denylist.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+            if !rules
+                .ssl
+                .denylist
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(&host))
+            {
                 rules.ssl.denylist.push(host);
             }
         }
         SslMode::Allowlist => {
-            rules.ssl.allowlist.retain(|h| !h.eq_ignore_ascii_case(&host));
+            rules
+                .ssl
+                .allowlist
+                .retain(|h| !h.eq_ignore_ascii_case(&host));
         }
     }
     state
@@ -382,11 +390,15 @@ async fn cmd_send_custom_request(
 fn cmd_get_graphql(
     state: State<'_, Arc<AppState>>,
     flow_id: String,
+    include_secrets: Option<bool>,
 ) -> Result<Option<Value>, String> {
+    let redaction = RedactionConfig {
+        enabled: !include_secrets.unwrap_or(false),
+    };
     let Some(detail) = state
         .engine
         .store
-        .get_flow_detail(&flow_id, &RedactionConfig::default(), 256 * 1024)
+        .get_flow_detail(&flow_id, &redaction, 256 * 1024)
         .map_err(|e| e.to_string())?
     else {
         return Ok(None);
@@ -414,10 +426,7 @@ fn cmd_set_throttle(
 }
 
 #[tauri::command]
-fn cmd_import_har(
-    state: State<'_, Arc<AppState>>,
-    har_json: String,
-) -> Result<usize, String> {
+fn cmd_import_har(state: State<'_, Arc<AppState>>, har_json: String) -> Result<usize, String> {
     let base_seq = state.engine.store.next_seq();
     let imported = import_har(&har_json, base_seq)?;
     let count = imported.len();
@@ -438,9 +447,7 @@ fn cmd_export_har(
     include_secrets: bool,
     limit: Option<usize>,
 ) -> Result<String, String> {
-    let cfg = RedactionConfig {
-        enabled: !include_secrets,
-    };
+    let raw_cfg = RedactionConfig { enabled: false };
     let summaries = state
         .engine
         .store
@@ -448,7 +455,11 @@ fn cmd_export_har(
         .map_err(|e| e.to_string())?;
     let mut details = Vec::with_capacity(summaries.len());
     for s in summaries {
-        if let Ok(Some(d)) = state.engine.store.get_flow_detail(&s.id, &cfg, 256 * 1024) {
+        if let Ok(Some(d)) = state
+            .engine
+            .store
+            .get_flow_detail(&s.id, &raw_cfg, 256 * 1024)
+        {
             details.push(d);
         }
     }
@@ -483,7 +494,6 @@ pub fn run() {
     let state_for_exit = Arc::clone(&app_state);
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.unminimize();
@@ -509,8 +519,13 @@ pub fn run() {
 
             // System Tray icon with Show / Restore Proxy / Quit.
             let show_item = MenuItem::with_id(app, "show", "Open Rustbat", true, None::<&str>)?;
-            let reset_item =
-                MenuItem::with_id(app, "reset_proxy", "Disable System Proxy", true, None::<&str>)?;
+            let reset_item = MenuItem::with_id(
+                app,
+                "reset_proxy",
+                "Disable System Proxy",
+                true,
+                None::<&str>,
+            )?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit Rustbat", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &reset_item, &quit_item])?;
 
@@ -529,7 +544,16 @@ pub fn run() {
                         }
                         "reset_proxy" => {
                             let st = app.state::<Arc<AppState>>();
-                            st.restore_proxy_if_active();
+                            st.system_proxy_enabled.store(false, Ordering::SeqCst);
+                            let _ = disable_system_proxy(&st.sentinel_path);
+                            let _ = app.emit(
+                                "proxy-event",
+                                &proxy_model::ProxyEvent::ProxyStateChanged {
+                                    listening: st.engine.is_listening(),
+                                    port: *st.listen_port.lock(),
+                                    system_proxy: false,
+                                },
+                            );
                         }
                         "quit" => {
                             let st = app.state::<Arc<AppState>>();

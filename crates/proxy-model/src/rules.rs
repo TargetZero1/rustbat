@@ -149,8 +149,10 @@ impl BreakpointRule {
         {
             return false;
         }
-        wildcard_match(&self.host_glob.to_ascii_lowercase(), &host.to_ascii_lowercase())
-            && wildcard_match(&self.path_glob, path)
+        wildcard_match(
+            &self.host_glob.to_ascii_lowercase(),
+            &host.to_ascii_lowercase(),
+        ) && wildcard_match(&self.path_glob, path)
     }
 }
 
@@ -200,7 +202,14 @@ impl MapRemoteRule {
         }
         let parsed = url::Url::parse(url).ok()?;
         let mut target = url::Url::parse(&self.target_base).ok()?;
-        target.set_path(parsed.path());
+        let base_path = target.path().trim_end_matches('/');
+        let req_path = parsed.path();
+        let joined = if base_path.is_empty() {
+            req_path.to_string()
+        } else {
+            format!("{base_path}/{}", req_path.trim_start_matches('/'))
+        };
+        target.set_path(&joined);
         target.set_query(parsed.query());
         Some(target.to_string())
     }

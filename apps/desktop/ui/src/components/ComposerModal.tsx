@@ -9,12 +9,13 @@ interface ComposerModalProps {
     method: string;
     url: string;
     headers: HeaderEntry[];
-    body: string;
+    body?: string;
   }) => Promise<void>;
   onClose: () => void;
 }
 
 export function ComposerModal({ source, onSend, onClose }: ComposerModalProps) {
+  const hasBinaryBody = Boolean(source && source.req_body_text == null && source.req_body_b64);
   const [method, setMethod] = useState(source?.summary.method ?? "GET");
   const [url, setUrl] = useState(source?.summary.url ?? "https://httpbin.org/get");
   const [headersText, setHeadersText] = useState(
@@ -26,10 +27,13 @@ export function ComposerModal({ source, onSend, onClose }: ComposerModalProps) {
       : "Accept: application/json\nUser-Agent: Rustbat/0.1"
   );
   const [body, setBody] = useState(source?.req_body_text ?? "");
+  const [bodyTouched, setBodyTouched] = useState(false);
   const [sending, setSending] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const submit = async () => {
     setSending(true);
+    setErrorMsg(null);
     try {
       const parsedHeaders: HeaderEntry[] = headersText
         .split("\n")
@@ -45,9 +49,12 @@ export function ComposerModal({ source, onSend, onClose }: ComposerModalProps) {
         method,
         url,
         headers: parsedHeaders,
-        body,
+        // Preserve stored binary body on Edit & Replay unless user explicitly typed an override.
+        body: hasBinaryBody && !bodyTouched ? undefined : body,
       });
       onClose();
+    } catch (err) {
+      setErrorMsg(String(err));
     } finally {
       setSending(false);
     }
@@ -65,6 +72,11 @@ export function ComposerModal({ source, onSend, onClose }: ComposerModalProps) {
           </button>
         </div>
         <div className="modal-body">
+          {errorMsg && (
+            <div className="bp-banner" style={{ borderColor: "var(--danger)", color: "var(--danger)" }}>
+              <span>Request failed: {errorMsg}</span>
+            </div>
+          )}
           <div className="field-row">
             <select
               className="select mono"
@@ -101,13 +113,18 @@ export function ComposerModal({ source, onSend, onClose }: ComposerModalProps) {
           </div>
           <div>
             <div className="rail-section-title" style={{ paddingLeft: 0 }}>
-              Body
+              {hasBinaryBody && !bodyTouched
+                ? `Body (preserving original ${source?.req_body_size ?? 0} B binary payload — type here to override)`
+                : "Body"}
             </div>
             <textarea
               className="textarea mono"
               style={{ minHeight: 150 }}
               value={body}
-              onChange={(e) => setBody(e.target.value)}
+              onChange={(e) => {
+                setBodyTouched(true);
+                setBody(e.target.value);
+              }}
             />
           </div>
         </div>

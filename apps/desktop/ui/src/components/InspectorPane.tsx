@@ -45,6 +45,7 @@ interface InspectorPaneProps {
   onAddBreakpoint: (host: string, path: string, method: string) => void;
   onBypassSsl: (host: string) => void;
   onToast: (msg: string) => void;
+  frameTick?: number;
   height?: number;
   width?: number;
 }
@@ -62,6 +63,7 @@ export function InspectorPane({
   onAddBreakpoint,
   onBypassSsl,
   onToast,
+  frameTick = 0,
   height,
   width,
 }: InspectorPaneProps) {
@@ -92,12 +94,12 @@ export function InspectorPane({
       );
     }
     if (detail.summary.protocol === "llm" || detail.summary.protocol === "mcp") {
-      getAiInspection(detail.summary.id)
+      getAiInspection(detail.summary.id, includeSecrets)
         .then(setAi)
         .catch(() => setAi(null));
     }
     if (detail.summary.protocol === "graphql" || detail.summary.graphql_op) {
-      getGraphQl(detail.summary.id)
+      getGraphQl(detail.summary.id, includeSecrets)
         .then(setGql)
         .catch(() => setGql(null));
     }
@@ -110,7 +112,14 @@ export function InspectorPane({
         .then(setFrames)
         .catch(() => setFrames([]));
     }
-  }, [flowId, detail?.summary.state, detail?.stream_frames_count]);
+  }, [
+    flowId,
+    detail?.summary.state,
+    detail?.summary.paused_phase,
+    detail?.stream_frames_count,
+    includeSecrets,
+    frameTick,
+  ]);
 
   if (!detail) {
     return (

@@ -83,7 +83,10 @@ pub async fn run_stdio_mcp(engine: Arc<ProxyEngine>, policy: McpPolicy) -> Resul
             }),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 match dispatch_tool(&engine, &policy, name, &args).await {
                     Ok(val) => json!({
                         "jsonrpc": "2.0",
@@ -400,14 +403,26 @@ async fn dispatch_tool(
     match name {
         "get_proxy_status" => {
             let count = engine.store.flow_count().map_err(|e| e.to_string())?;
-            let rules = engine.rules.read().clone();
+            let rules = engine.store.load_rules();
             let ca_trusted =
                 net_win32::is_root_ca_installed(engine.ca.ca_der().as_ref()).unwrap_or(false);
+            let external_listening = !engine.is_listening()
+                && tokio::time::timeout(
+                    std::time::Duration::from_millis(60),
+                    tokio::net::TcpStream::connect(engine.config.listen_addr),
+                )
+                .await
+                .is_ok_and(|r| r.is_ok());
+            let mut paused = engine.paused_flow_ids();
+            if paused.is_empty() {
+                paused = engine.store.list_paused_flow_ids();
+            }
             Ok(json!({
-                "listening": engine.is_listening(),
+                "listening": engine.is_listening() || external_listening,
+                "external_proxy_detected": external_listening,
                 "listen_addr": engine.config.listen_addr.to_string(),
                 "flow_count": count,
-                "paused_flows": engine.paused_flow_ids(),
+                "paused_flows": paused,
                 "ca_sha256": engine.ca.sha256_fingerprint(),
                 "ca_trusted_current_user": ca_trusted,
                 "ssl_mode": rules.ssl.mode,
@@ -513,15 +528,21 @@ async fn dispatch_tool(
                 return Ok(json!({ "pointer": ptr, "value": target }));
             }
 
-            let bytes = scrubbed.as_bytes();
-            let start = offset.min(bytes.len());
-            let end = (start + limit).min(bytes.len());
-            let slice = String::from_utf8_lossy(&bytes[start..end]).into_owned();
+            let len = scrubbed.len();
+            let mut start = offset.min(len);
+            while start > 0 && !scrubbed.is_char_boundary(start) {
+                start -= 1;
+            }
+            let mut end = (start + limit).min(len);
+            while end < len && !scrubbed.is_char_boundary(end) {
+                end += 1;
+            }
+            let slice = scrubbed[start..end].to_string();
             Ok(json!({
-                "total_bytes": bytes.len(),
+                "total_bytes": len,
                 "offset": start,
                 "returned_bytes": end - start,
-                "has_more": end < bytes.len(),
+                "has_more": end < len,
                 "content": slice,
             }))
         }
@@ -548,7 +569,9 @@ async fn dispatch_tool(
             ) {
                 return Ok(json!({ "kind": "mcp", "call": mcp_call }));
             }
-            Err(format!("flow {id} is neither a recognized LLM nor MCP JSON-RPC call"))
+            Err(format!(
+                "flow {id} is neither a recognized LLM nor MCP JSON-RPC call"
+            ))
         }
         "get_stream_frames" => {
             let id = req_str(args, "flow_id")?;
@@ -631,10 +654,9 @@ async fn dispatch_tool(
         }
         "export_flow_snippet" => {
             let id = req_str(args, "flow_id")?;
-            let fmt = SnippetFormat::parse(
-                args.get("format").and_then(Value::as_str).unwrap_or("curl"),
-            )
-            .ok_or_else(|| "unsupported format".to_string())?;
+            let fmt =
+                SnippetFormat::parse(args.get("format").and_then(Value::as_str).unwrap_or("curl"))
+                    .ok_or_else(|| "unsupported format".to_string())?;
             let detail = engine
                 .store
                 .get_flow_detail(id, &RedactionConfig { enabled: false }, 128 * 1024)
@@ -657,7 +679,10 @@ async fn dispatch_tool(
                 }
             }
             let req = ReplayRequest {
-                method: args.get("method").and_then(Value::as_str).map(str::to_string),
+                method: args
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 url: args.get("url").and_then(Value::as_str).map(str::to_string),
                 set_headers,
                 body_override: args
@@ -676,18 +701,12 @@ async fn dispatch_tool(
                 return Err("manage_breakpoint is disabled (start MCP with --allow-rules)".into());
             }
             let action = req_str(args, "action")?;
-            let mut rules = engine.rules.read().clone();
+            let mut rules = engine.store.load_rules();
             match action {
                 "list" => {}
                 "add" => {
-                    let host = args
-                        .get("host_glob")
-                        .and_then(Value::as_str)
-                        .unwrap_or("*");
-                    let path = args
-                        .get("path_glob")
-                        .and_then(Value::as_str)
-                        .unwrap_or("*");
+                    let host = args.get("host_glob").and_then(Value::as_str).unwrap_or("*");
+                    let path = args.get("path_glob").and_then(Value::as_str).unwrap_or("*");
                     let method = args
                         .get("method")
                         .and_then(Value::as_str)
@@ -700,19 +719,25 @@ async fn dispatch_tool(
                     rules
                         .breakpoints
                         .push(BreakpointRule::new(host, path, method, phase));
-                    engine.update_rules(rules.clone()).map_err(|e| e.to_string())?;
+                    engine
+                        .update_rules(rules.clone())
+                        .map_err(|e| e.to_string())?;
                 }
                 "delete" => {
                     let rid = req_str(args, "rule_id")?;
                     rules.breakpoints.retain(|b| b.id != rid);
-                    engine.update_rules(rules.clone()).map_err(|e| e.to_string())?;
+                    engine
+                        .update_rules(rules.clone())
+                        .map_err(|e| e.to_string())?;
                 }
                 "toggle" => {
                     let rid = req_str(args, "rule_id")?;
                     if let Some(b) = rules.breakpoints.iter_mut().find(|b| b.id == rid) {
                         b.enabled = !b.enabled;
                     }
-                    engine.update_rules(rules.clone()).map_err(|e| e.to_string())?;
+                    engine
+                        .update_rules(rules.clone())
+                        .map_err(|e| e.to_string())?;
                 }
                 _ => return Err(format!("unknown action {action}")),
             }
@@ -747,7 +772,7 @@ async fn dispatch_tool(
                 return Err("manage_mock_rule is disabled (start MCP with --allow-rules)".into());
             }
             let action = req_str(args, "action")?;
-            let mut rules = engine.rules.read().clone();
+            let mut rules = engine.store.load_rules();
             match action {
                 "list" => {}
                 "add" => {
@@ -757,10 +782,7 @@ async fn dispatch_tool(
                         .and_then(Value::as_str)
                         .unwrap_or("mcp-mock")
                         .to_string();
-                    let status = args
-                        .get("status")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(200) as u16;
+                    let status = args.get("status").and_then(Value::as_u64).unwrap_or(200) as u16;
                     let body = args.get("body").and_then(Value::as_str).map(str::to_string);
                     let method = args
                         .get("method")
@@ -779,19 +801,25 @@ async fn dispatch_tool(
                         local_file: None,
                         delay_ms,
                     });
-                    engine.update_rules(rules.clone()).map_err(|e| e.to_string())?;
+                    engine
+                        .update_rules(rules.clone())
+                        .map_err(|e| e.to_string())?;
                 }
                 "delete" => {
                     let rid = req_str(args, "rule_id")?;
                     rules.mocks.retain(|m| m.id != rid);
-                    engine.update_rules(rules.clone()).map_err(|e| e.to_string())?;
+                    engine
+                        .update_rules(rules.clone())
+                        .map_err(|e| e.to_string())?;
                 }
                 "toggle" => {
                     let rid = req_str(args, "rule_id")?;
                     if let Some(m) = rules.mocks.iter_mut().find(|m| m.id == rid) {
                         m.enabled = !m.enabled;
                     }
-                    engine.update_rules(rules.clone()).map_err(|e| e.to_string())?;
+                    engine
+                        .update_rules(rules.clone())
+                        .map_err(|e| e.to_string())?;
                 }
                 _ => return Err(format!("unknown action {action}")),
             }

@@ -172,7 +172,9 @@ mod imp {
     use super::*;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, GetLastError, HANDLE};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, GetLastError, HANDLE,
+    };
     use windows::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCP6TABLE_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
         TCP_TABLE_OWNER_PID_ALL,
@@ -183,9 +185,9 @@ mod imp {
     use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
     use windows::Win32::Security::Cryptography::{
         CERT_OPEN_STORE_FLAGS, CERT_QUERY_ENCODING_TYPE, CERT_STORE_ADD_REPLACE_EXISTING,
-        CERT_STORE_PROV_SYSTEM_W, CERT_SYSTEM_STORE_CURRENT_USER,
-        CertAddEncodedCertificateToStore, CertCloseStore, CertDeleteCertificateFromStore,
-        CertEnumCertificatesInStore, CertOpenStore, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+        CERT_STORE_PROV_SYSTEM_W, CERT_SYSTEM_STORE_CURRENT_USER, CertAddEncodedCertificateToStore,
+        CertCloseStore, CertDeleteCertificateFromStore, CertEnumCertificatesInStore, CertOpenStore,
+        PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
     };
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ, RegCloseKey,
@@ -199,8 +201,7 @@ mod imp {
     const STILL_ACTIVE_CODE: u32 = 259;
     use windows::core::{PCWSTR, PWSTR};
 
-    const INET_SETTINGS_KEY: &str =
-        r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    const INET_SETTINGS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
     fn wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
@@ -314,7 +315,14 @@ mod imp {
         let wname = wide(name);
         let mut size: u32 = 0;
         let status = unsafe {
-            RegQueryValueExW(hkey, PCWSTR(wname.as_ptr()), None, None, None, Some(&mut size))
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(wname.as_ptr()),
+                None,
+                None,
+                None,
+                Some(&mut size),
+            )
         };
         if status.is_err() || size < 2 {
             return None;
@@ -340,9 +348,8 @@ mod imp {
     fn set_reg_dword(hkey: HKEY, name: &str, value: u32) -> Result<(), OsNetError> {
         let wname = wide(name);
         let bytes = value.to_le_bytes();
-        let status = unsafe {
-            RegSetValueExW(hkey, PCWSTR(wname.as_ptr()), 0, REG_DWORD, Some(&bytes))
-        };
+        let status =
+            unsafe { RegSetValueExW(hkey, PCWSTR(wname.as_ptr()), 0, REG_DWORD, Some(&bytes)) };
         if status.is_err() {
             return Err(OsNetError::Win32 {
                 api: "RegSetValueExW(DWORD)",
@@ -355,12 +362,10 @@ mod imp {
     fn set_reg_sz(hkey: HKEY, name: &str, value: &str) -> Result<(), OsNetError> {
         let wname = wide(name);
         let wval = wide(value);
-        let bytes = unsafe {
-            std::slice::from_raw_parts(wval.as_ptr() as *const u8, wval.len() * 2)
-        };
-        let status = unsafe {
-            RegSetValueExW(hkey, PCWSTR(wname.as_ptr()), 0, REG_SZ, Some(bytes))
-        };
+        let bytes =
+            unsafe { std::slice::from_raw_parts(wval.as_ptr() as *const u8, wval.len() * 2) };
+        let status =
+            unsafe { RegSetValueExW(hkey, PCWSTR(wname.as_ptr()), 0, REG_SZ, Some(bytes)) };
         if status.is_err() {
             return Err(OsNetError::Win32 {
                 api: "RegSetValueExW(SZ)",
@@ -545,11 +550,14 @@ mod imp {
     }
 
     fn find_pid_by_local_port(port: u16, is_ipv6: bool) -> Option<u32> {
-        let af = if is_ipv6 { AF_INET6.0 as u32 } else { AF_INET.0 as u32 };
-        let mut size: u32 = 0;
-        let first = unsafe {
-            GetExtendedTcpTable(None, &mut size, false, af, TCP_TABLE_OWNER_PID_ALL, 0)
+        let af = if is_ipv6 {
+            AF_INET6.0 as u32
+        } else {
+            AF_INET.0 as u32
         };
+        let mut size: u32 = 0;
+        let first =
+            unsafe { GetExtendedTcpTable(None, &mut size, false, af, TCP_TABLE_OWNER_PID_ALL, 0) };
         if first != ERROR_INSUFFICIENT_BUFFER.0 && first != 0 {
             return None;
         }
@@ -599,8 +607,13 @@ mod imp {
         let mut buf = vec![0u16; 1024];
         let mut len = buf.len() as u32;
         unsafe {
-            QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
-                .ok()?;
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .ok()?;
         }
         Some(String::from_utf16_lossy(&buf[..len as usize]))
     }

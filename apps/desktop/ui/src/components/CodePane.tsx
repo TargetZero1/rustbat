@@ -98,10 +98,16 @@ interface CodePaneProps {
 export function CodePane({ value, dark, readOnly = true, onChange }: CodePaneProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
 
+  const formatted = readOnly ? formatMaybeJson(value) : { text: value, isJson: value.trim().startsWith("{") || value.trim().startsWith("[") };
+  const isJson = formatted.isJson;
+  const targetText = formatted.text;
+
+  // Mount editor once per (dark, readOnly, isJson) so typing in editable mode never destroys focus/cursor/undo.
   useEffect(() => {
     if (!hostRef.current) return;
-    const { text, isJson } = readOnly ? formatMaybeJson(value) : { text: value, isJson: value.trim().startsWith("{") };
 
     const extensions = [
       lineNumbers(),
@@ -115,16 +121,18 @@ export function CodePane({ value, dark, readOnly = true, onChange }: CodePanePro
     if (isJson) {
       extensions.push(json());
     }
-    if (!readOnly && onChange) {
+    if (!readOnly) {
       extensions.push(
         EditorView.updateListener.of((u) => {
-          if (u.docChanged) onChange(u.state.doc.toString());
+          if (u.docChanged && onChangeRef.current) {
+            onChangeRef.current(u.state.doc.toString());
+          }
         })
       );
     }
 
     const view = new EditorView({
-      state: EditorState.create({ doc: text, extensions }),
+      state: EditorState.create({ doc: targetText, extensions }),
       parent: hostRef.current,
     });
     viewRef.current = view;
@@ -133,7 +141,20 @@ export function CodePane({ value, dark, readOnly = true, onChange }: CodePanePro
       view.destroy();
       viewRef.current = null;
     };
-  }, [value, dark, readOnly]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dark, readOnly, isJson]);
+
+  // Sync external value changes without destroying EditorView when text differs.
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    const current = view.state.doc.toString();
+    if (current !== targetText) {
+      view.dispatch({
+        changes: { from: 0, to: current.length, insert: targetText },
+      });
+    }
+  }, [targetText]);
 
   return <div ref={hostRef} className="cm-container selectable" />;
 }

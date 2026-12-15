@@ -55,15 +55,70 @@ static SENSITIVE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid sensitive key regex")
 });
 
+pub fn is_already_redacted(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with("[REDACTED len=") && t.ends_with(']')
+}
+
 /// Deterministic redaction token preserving length and a 6-hex fingerprint
 /// so agents and diffs can check credential equality without exposing secrets.
 pub fn redact_value(raw: &str) -> String {
+    if is_already_redacted(raw) {
+        return raw.trim().to_string();
+    }
     let mut hasher = Sha256::new();
     hasher.update(b"rustbat-redact-v1:");
     hasher.update(raw.as_bytes());
     let digest = hasher.finalize();
     let fp = hex::encode(&digest[..3]);
     format!("[REDACTED len={} fp={}]", raw.len(), fp)
+}
+
+static SENSITIVE_QUERY_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(key|api_?key|token|access_?token|refresh_?token|auth|secret|password|passwd|sig|signature|jwt|session|gsessionid|bearer|x-api-key|x-goog-api-key)$")
+        .expect("valid sensitive query key regex")
+});
+
+/// Scrub sensitive query parameters and inline API-key tokens from a URL.
+pub fn redact_url(raw_url: &str, cfg: &RedactionConfig) -> String {
+    if !cfg.enabled || raw_url.is_empty() {
+        return raw_url.to_string();
+    }
+    let Ok(mut parsed) = url::Url::parse(raw_url) else {
+        return redact_plain_patterns(raw_url);
+    };
+    if parsed.query().is_none() {
+        return raw_url.to_string();
+    }
+    let mut changed = false;
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| {
+            let k_str = k.into_owned();
+            let v_str = v.into_owned();
+            if !v_str.is_empty() && SENSITIVE_QUERY_KEY_RE.is_match(&k_str) {
+                changed = true;
+                (k_str, redact_value(&v_str))
+            } else {
+                let scrubbed = redact_plain_patterns(&v_str);
+                if scrubbed != v_str {
+                    changed = true;
+                }
+                (k_str, scrubbed)
+            }
+        })
+        .collect();
+    if !changed {
+        return raw_url.to_string();
+    }
+    {
+        let mut qp = parsed.query_pairs_mut();
+        qp.clear();
+        for (k, v) in pairs {
+            qp.append_pair(&k, &v);
+        }
+    }
+    parsed.to_string()
 }
 
 pub fn is_sensitive_header(name: &str) -> bool {
@@ -160,6 +215,19 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert!(a.starts_with("[REDACTED len=23 fp="));
+    }
+
+    #[test]
+    fn redacts_url_query_secrets_and_is_idempotent() {
+        let cfg = RedactionConfig::default();
+        let u = "https://example.com/v1?key=AIzaSySecretKey1234567890&limit=10";
+        let once = redact_url(u, &cfg);
+        assert!(!once.contains("AIzaSySecretKey"));
+        assert!(once.contains("limit=10"));
+        assert_eq!(
+            redact_value(&redact_value("secret-1")),
+            redact_value("secret-1")
+        );
     }
 
     #[test]

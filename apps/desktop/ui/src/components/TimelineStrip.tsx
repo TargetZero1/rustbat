@@ -141,6 +141,7 @@ export function TimelineStrip({
                 fill={barColor(f)}
                 opacity={isSel ? 1 : 0.78}
                 style={{ cursor: "pointer" }}
+                onMouseDown={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation();
                   onSelectFlow(f.id);

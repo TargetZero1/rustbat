@@ -26,14 +26,16 @@ pub fn decompress_body(raw: &[u8], content_encoding: Option<&str>) -> Result<Vec
 
     // Handle chained encodings (e.g. "gzip, br") in reverse order.
     let mut current = raw.to_vec();
-    for layer in enc.split(',').rev().map(str::trim).filter(|s| !s.is_empty()) {
+    for layer in enc
+        .split(',')
+        .rev()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         current = match layer.to_ascii_lowercase().as_str() {
             "gzip" | "x-gzip" => read_bounded(GzDecoder::new(current.as_slice()), layer)?,
             "deflate" => read_bounded(DeflateDecoder::new(current.as_slice()), layer)?,
-            "br" => read_bounded(
-                brotli::Decompressor::new(current.as_slice(), 4096),
-                layer,
-            )?,
+            "br" => read_bounded(brotli::Decompressor::new(current.as_slice(), 4096), layer)?,
             "zstd" => {
                 let dec = zstd::stream::Decoder::new(current.as_slice()).map_err(|e| {
                     DecodeError::Decompress {

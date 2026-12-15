@@ -99,6 +99,8 @@ pub struct ProxyEngine {
     pub ca: Arc<CertificateAuthority>,
     pub store: Arc<FlowStore>,
     pub rules: Arc<RwLock<RuleSet>>,
+    rules_mtime: Mutex<Option<std::time::SystemTime>>,
+    rules_last_checked: Mutex<Instant>,
     upstream: UpstreamClient,
     paused: Mutex<HashMap<String, oneshot::Sender<BreakpointResolution>>>,
     events: broadcast::Sender<ProxyEvent>,
@@ -121,17 +123,40 @@ impl ProxyEngine {
         upstream: UpstreamClient,
     ) -> Arc<Self> {
         let rules = store.load_rules();
+        let mtime = store.rules_mtime();
         let (events, _) = broadcast::channel(2048);
         Arc::new(Self {
             config,
             ca,
             store,
             rules: Arc::new(RwLock::new(rules)),
+            rules_mtime: Mutex::new(mtime),
+            rules_last_checked: Mutex::new(Instant::now()),
             upstream,
             paused: Mutex::new(HashMap::new()),
             events,
             listening: AtomicBool::new(false),
         })
+    }
+
+    /// Hot-reload `rules.json` when modified externally (e.g., via `rustbat mcp --allow-rules`).
+    pub fn sync_rules_from_disk(&self) {
+        let mut last = self.rules_last_checked.lock();
+        if last.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        *last = Instant::now();
+        drop(last);
+
+        let disk_mtime = self.store.rules_mtime();
+        let mut cached = self.rules_mtime.lock();
+        if disk_mtime != *cached {
+            *cached = disk_mtime;
+            drop(cached);
+            let fresh = self.store.load_rules();
+            *self.rules.write() = fresh;
+            let _ = self.events.send(ProxyEvent::RulesChanged);
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<ProxyEvent> {
@@ -151,35 +176,57 @@ impl ProxyEngine {
         flow_id: &str,
         resolution: BreakpointResolution,
     ) -> Result<(), ProxyError> {
-        let tx = self
-            .paused
-            .lock()
-            .remove(flow_id)
-            .ok_or_else(|| ProxyError::BreakpointNotFound(flow_id.to_string()))?;
-        let _ = tx.send(resolution);
-        Ok(())
+        let resolved = self
+            .store
+            .resolve_flow_id(flow_id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| flow_id.to_string());
+        if let Some(tx) = self.paused.lock().remove(&resolved) {
+            let _ = tx.send(resolution);
+            return Ok(());
+        }
+        // Cross-process mailbox fallback (e.g. `rustbat mcp --allow-rules` resolving a breakpoint held by Desktop/`rustbat start`).
+        if self
+            .store
+            .list_paused_flow_ids()
+            .iter()
+            .any(|p| p == &resolved)
+        {
+            let dir = self.store.data_dir().join("bp_resolve");
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join(format!("{resolved}.json"));
+            let json = serde_json::to_string(&resolution)
+                .map_err(|e| ProxyError::Store(proxy_store::StoreError::Json(e)))?;
+            std::fs::write(&path, json)
+                .map_err(|e| ProxyError::Store(proxy_store::StoreError::Io(e)))?;
+            return Ok(());
+        }
+        Err(ProxyError::BreakpointNotFound(flow_id.to_string()))
     }
 
     pub fn update_rules(&self, new_rules: RuleSet) -> Result<(), ProxyError> {
         self.store.save_rules(&new_rules)?;
+        *self.rules_mtime.lock() = self.store.rules_mtime();
         *self.rules.write() = new_rules;
         let _ = self.events.send(ProxyEvent::RulesChanged);
         Ok(())
     }
 
     pub async fn start(self: Arc<Self>) -> Result<ProxyHandle, ProxyError> {
-        let listener = TcpListener::bind(self.config.listen_addr)
+        let addr = self.config.listen_addr;
+        self.start_on(addr).await
+    }
+
+    /// Bind and run the proxy listener on `addr` while preserving this `ProxyEngine` instance
+    /// (keeps rules, paused breakpoints, and event subscribers intact across stop/start toggles).
+    pub async fn start_on(self: Arc<Self>, addr: SocketAddr) -> Result<ProxyHandle, ProxyError> {
+        let listener = TcpListener::bind(addr)
             .await
-            .map_err(|source| ProxyError::Bind {
-                addr: self.config.listen_addr,
-                source,
-            })?;
+            .map_err(|source| ProxyError::Bind { addr, source })?;
         let local_addr = listener
             .local_addr()
-            .map_err(|source| ProxyError::Bind {
-                addr: self.config.listen_addr,
-                source,
-            })?;
+            .map_err(|source| ProxyError::Bind { addr, source })?;
 
         self.listening.store(true, Ordering::SeqCst);
         let _ = self.events.send(ProxyEvent::ProxyStateChanged {
@@ -344,17 +391,17 @@ impl ProxyEngine {
         });
 
         let mut client_io = TokioIo::new(upgraded);
-        let (req_bytes, res_bytes, err_msg) = match TcpStream::connect(format!("{host}:{port}")).await
-        {
-            Ok(mut upstream) => {
-                let _ = upstream.set_nodelay(true);
-                match tokio::io::copy_bidirectional(&mut client_io, &mut upstream).await {
-                    Ok((c2s, s2c)) => (c2s, s2c, None),
-                    Err(e) => (0, 0, Some(e.to_string())),
+        let (req_bytes, res_bytes, err_msg) =
+            match TcpStream::connect(format!("{host}:{port}")).await {
+                Ok(mut upstream) => {
+                    let _ = upstream.set_nodelay(true);
+                    match tokio::io::copy_bidirectional(&mut client_io, &mut upstream).await {
+                        Ok((c2s, s2c)) => (c2s, s2c, None),
+                        Err(e) => (0, 0, Some(e.to_string())),
+                    }
                 }
-            }
-            Err(e) => (0, 0, Some(e.to_string())),
-        };
+                Err(e) => (0, 0, Some(e.to_string())),
+            };
 
         let mut final_summary = summary;
         final_summary.req_bytes = req_bytes;
@@ -539,7 +586,8 @@ impl ProxyEngine {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
 
-        let (scheme, host, port, path_and_query) = match resolve_target(&req, mitm_target.as_ref()) {
+        let (scheme, host, port, path_and_query) = match resolve_target(&req, mitm_target.as_ref())
+        {
             Ok(t) => t,
             Err(msg) => return text_response(StatusCode::BAD_REQUEST, &msg),
         };
@@ -557,12 +605,17 @@ impl ProxyEngine {
         let method = req.method().as_str().to_string();
         let http_version = format!("{:?}", req.version());
 
+        self.sync_rules_from_disk();
         let original_url = build_url(&scheme, &host, port, &path_and_query);
         // Apply Map Remote rewrite if configured.
         let (eff_scheme, eff_host, eff_port, eff_path, url) =
             self.apply_map_remote(&original_url, scheme, host, port, path_and_query);
 
         let mut req_headers = extract_headers(req.headers());
+        if url != original_url {
+            // Ensure upstream receives the rewritten target Host authority, not the old public Host.
+            req_headers.retain(|h| !h.name.eq_ignore_ascii_case("host"));
+        }
         let (_, req_body_incoming) = req.into_parts();
         let mut req_bytes = match req_body_incoming.collect().await {
             Ok(c) => c.to_bytes(),
@@ -576,7 +629,7 @@ impl ProxyEngine {
 
         let req_enc = find_header(&req_headers, "content-encoding").map(str::to_string);
         let req_ct = find_header(&req_headers, "content-type").map(str::to_string);
-        let (req_text, req_b64, req_trunc) = decode_body_for_display(
+        let (mut req_text, mut req_b64, mut req_trunc) = decode_body_for_display(
             &req_bytes,
             req_enc.as_deref(),
             req_ct.as_deref(),
@@ -632,19 +685,26 @@ impl ProxyEngine {
         // Apply Network Conditioning / Throttling + Chaos 503 injection
         let throttle = self.rules.read().throttle.clone();
         if throttle.latency_ms > 0 {
-            let jitter = if throttle.jitter_ms > 0 {
-                (seq.wrapping_mul(2654435761) % (throttle.jitter_ms * 2))
+            let delay_ms = if throttle.jitter_ms > 0 {
+                let span = throttle.jitter_ms.saturating_mul(2).saturating_add(1);
+                let offset = seq.wrapping_mul(2654435761) % span;
+                throttle
+                    .latency_ms
+                    .saturating_add(offset)
                     .saturating_sub(throttle.jitter_ms)
             } else {
-                0
+                throttle.latency_ms
             };
-            tokio::time::sleep(Duration::from_millis(throttle.latency_ms + jitter)).await;
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
         }
-        if throttle.chaos_503_pct > 0 && ((seq % 100) as u8) < throttle.chaos_503_pct {
+        if throttle.chaos_503_pct > 0
+            && ((seq.wrapping_mul(2654435761) % 100) as u8) < throttle.chaos_503_pct
+        {
             let total_ms = round2(t0.elapsed().as_secs_f64() * 1000.0);
-            let chaos_body = Bytes::from(
-                r#"{"error":"service_unavailable","injected_by":"rustbat_chaos_503"}"#,
-            );
+            let chaos_body =
+                Bytes::from(r#"{"error":"service_unavailable","injected_by":"rustbat_chaos_503"}"#);
             summary.status = Some(503);
             summary.state = FlowState::Completed;
             summary.mocked = true;
@@ -735,6 +795,16 @@ impl ProxyEngine {
                     }
                     if let Some(b) = body {
                         req_bytes = Bytes::from(b);
+                        req_headers.retain(|h| !h.name.eq_ignore_ascii_case("content-encoding"));
+                        let (t, b64, tr) = decode_body_for_display(
+                            &req_bytes,
+                            None,
+                            req_ct.as_deref(),
+                            DEFAULT_PREVIEW_LIMIT,
+                        );
+                        req_text = t;
+                        req_b64 = b64;
+                        req_trunc = tr;
                     }
                 }
                 BreakpointResolution::Continue => {}
@@ -742,6 +812,9 @@ impl ProxyEngine {
             summary.state = FlowState::Active;
             summary.paused_phase = None;
             summary.req_bytes = req_bytes.len() as u64;
+            let _ = self.events.send(ProxyEvent::FlowUpdated {
+                summary: summary.clone(),
+            });
         }
 
         // 2) Mock / Map Local rule check
@@ -864,7 +937,10 @@ impl ProxyEngine {
                 };
                 let _ = self.store.upsert_flow(&detail, Some(&req_bytes), None);
                 let _ = self.events.send(ProxyEvent::FlowCompleted { summary });
-                return text_response(StatusCode::BAD_GATEWAY, &format!("Rustbat upstream error: {e}"));
+                return text_response(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("Rustbat upstream error: {e}"),
+                );
             }
         };
 
@@ -873,7 +949,7 @@ impl ProxyEngine {
         let mut res_headers = extract_headers(&res_parts.headers);
         self.apply_header_rewrites(&url, RewriteTarget::ResponseHeader, &mut res_headers);
         let res_ct = find_header(&res_headers, "content-type").map(str::to_string);
-        let res_enc = find_header(&res_headers, "content-encoding").map(str::to_string);
+        let mut res_enc = find_header(&res_headers, "content-encoding").map(str::to_string);
 
         let proto = detect_protocol(
             &eff_host,
@@ -949,7 +1025,8 @@ impl ProxyEngine {
                             if last_emit.elapsed() >= Duration::from_millis(250) {
                                 last_emit = Instant::now();
                                 summary.res_bytes = total_bytes;
-                                summary.duration_ms = Some(round2(t0.elapsed().as_secs_f64() * 1000.0));
+                                summary.duration_ms =
+                                    Some(round2(t0.elapsed().as_secs_f64() * 1000.0));
                                 let _ = eng.events.send(ProxyEvent::FlowUpdated {
                                     summary: summary.clone(),
                                 });
@@ -1072,6 +1149,7 @@ impl ProxyEngine {
         if let Some(rewritten) = self.apply_body_rewrites(&url, &res_bytes, res_enc.as_deref()) {
             res_bytes = Bytes::from(rewritten);
             res_headers.retain(|h| !h.name.eq_ignore_ascii_case("content-encoding"));
+            res_enc = None;
         }
 
         let (mut res_text, mut res_b64, mut res_trunc) = decode_body_for_display(
@@ -1224,7 +1302,11 @@ impl ProxyEngine {
         path_and_query: String,
         proc_info: Option<ProcessInfo>,
     ) -> Response<DynBody> {
-        let ws_key = match req.headers().get("sec-websocket-key").and_then(|v| v.to_str().ok()) {
+        let ws_key = match req
+            .headers()
+            .get("sec-websocket-key")
+            .and_then(|v| v.to_str().ok())
+        {
             Some(k) => k.to_string(),
             None => return text_response(StatusCode::BAD_REQUEST, "Missing Sec-WebSocket-Key"),
         };
@@ -1267,6 +1349,100 @@ impl ProxyEngine {
             mocked: false,
             replayed: false,
         };
+        // Connect upstream BEFORE returning 101 so auth/subprotocol headers are preserved and errors surface cleanly.
+        let mut ws_req =
+            match tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+                ws_url.as_str(),
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    return text_response(
+                        StatusCode::BAD_REQUEST,
+                        &format!("Invalid WebSocket URL: {e}"),
+                    );
+                }
+            };
+        for h in &req_headers {
+            let lower = h.name.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "host"
+                    | "connection"
+                    | "upgrade"
+                    | "sec-websocket-key"
+                    | "sec-websocket-version"
+                    | "sec-websocket-extensions"
+                    | "proxy-connection"
+                    | "proxy-authorization"
+            ) {
+                continue;
+            }
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(h.name.as_bytes()),
+                HeaderValue::from_str(&h.value),
+            ) {
+                ws_req.headers_mut().append(name, val);
+            }
+        }
+        let connector = tokio_tungstenite::Connector::Rustls(self.upstream.tls_config_h1());
+        let (upstream_ws, upstream_resp) = match tokio_tungstenite::connect_async_tls_with_config(
+            ws_req,
+            None,
+            false,
+            Some(connector),
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                let mut err_summary = summary;
+                err_summary.status = Some(502);
+                err_summary.state = FlowState::Error;
+                err_summary.error = Some(format!("WebSocket upstream error: {e}"));
+                err_summary.duration_ms = Some(round2(t0.elapsed().as_secs_f64() * 1000.0));
+                let detail = FlowDetail {
+                    summary: err_summary.clone(),
+                    http_version: "WebSocket".into(),
+                    timing: TimingBreakdown {
+                        started_at_ms,
+                        total_ms: err_summary.duration_ms,
+                        ..Default::default()
+                    },
+                    req_headers,
+                    res_headers: Vec::new(),
+                    req_body_text: None,
+                    req_body_b64: None,
+                    req_body_size: 0,
+                    req_body_truncated: false,
+                    res_body_text: None,
+                    res_body_b64: None,
+                    res_body_size: 0,
+                    res_body_truncated: false,
+                    req_sha256: None,
+                    res_sha256: None,
+                    stream_frames_count: 0,
+                    grpc_status: None,
+                    grpc_message: None,
+                    notes: None,
+                };
+                let _ = self.store.upsert_flow(&detail, None, None);
+                let _ = self.events.send(ProxyEvent::FlowCompleted {
+                    summary: err_summary,
+                });
+                return text_response(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("WebSocket upstream error: {e}"),
+                );
+            }
+        };
+
+        let negotiated_proto = upstream_resp
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let upstream_res_headers = extract_headers(upstream_resp.headers());
+
         let _ = self.events.send(ProxyEvent::FlowStarted {
             summary: summary.clone(),
         });
@@ -1283,54 +1459,40 @@ impl ProxyEngine {
             )
             .await;
 
-            let connector = tokio_tungstenite::Connector::Rustls(eng.upstream.tls_config_h1());
-            let upstream_res =
-                tokio_tungstenite::connect_async_tls_with_config(&ws_url, None, false, Some(connector))
-                    .await;
-
             let mut final_summary = summary;
             let mut frames_count: u64 = 0;
             let mut c2s_bytes: u64 = 0;
             let mut s2c_bytes: u64 = 0;
 
-            match upstream_res {
-                Ok((upstream_ws, _)) => {
-                    let (mut c_sink, mut c_stream) = client_ws.split();
-                    let (mut u_sink, mut u_stream) = upstream_ws.split();
-                    loop {
-                        tokio::select! {
-                            msg = c_stream.next() => match msg {
-                                Some(Ok(m)) => {
-                                    let frame = ws_msg_to_frame(frames_count, FrameDirection::ClientToServer, &m);
-                                    c2s_bytes += frame.size as u64;
-                                    frames_count += 1;
-                                    let _ = eng.store.append_stream_frame(&id, &frame);
-                                    let _ = eng.events.send(ProxyEvent::StreamFrameAdded { flow_id: id.clone(), frame });
-                                    if u_sink.send(m).await.is_err() { break; }
-                                }
-                                _ => break,
-                            },
-                            msg = u_stream.next() => match msg {
-                                Some(Ok(m)) => {
-                                    let frame = ws_msg_to_frame(frames_count, FrameDirection::ServerToClient, &m);
-                                    s2c_bytes += frame.size as u64;
-                                    frames_count += 1;
-                                    let _ = eng.store.append_stream_frame(&id, &frame);
-                                    let _ = eng.events.send(ProxyEvent::StreamFrameAdded { flow_id: id.clone(), frame });
-                                    if c_sink.send(m).await.is_err() { break; }
-                                }
-                                _ => break,
-                            }
+            let (mut c_sink, mut c_stream) = client_ws.split();
+            let (mut u_sink, mut u_stream) = upstream_ws.split();
+            loop {
+                tokio::select! {
+                    msg = c_stream.next() => match msg {
+                        Some(Ok(m)) => {
+                            let frame = ws_msg_to_frame(frames_count, FrameDirection::ClientToServer, &m);
+                            c2s_bytes += frame.size as u64;
+                            frames_count += 1;
+                            let _ = eng.store.append_stream_frame(&id, &frame);
+                            let _ = eng.events.send(ProxyEvent::StreamFrameAdded { flow_id: id.clone(), frame });
+                            if u_sink.send(m).await.is_err() { break; }
                         }
+                        _ => break,
+                    },
+                    msg = u_stream.next() => match msg {
+                        Some(Ok(m)) => {
+                            let frame = ws_msg_to_frame(frames_count, FrameDirection::ServerToClient, &m);
+                            s2c_bytes += frame.size as u64;
+                            frames_count += 1;
+                            let _ = eng.store.append_stream_frame(&id, &frame);
+                            let _ = eng.events.send(ProxyEvent::StreamFrameAdded { flow_id: id.clone(), frame });
+                            if c_sink.send(m).await.is_err() { break; }
+                        }
+                        _ => break,
                     }
-                    final_summary.state = FlowState::Completed;
-                }
-                Err(e) => {
-                    final_summary.state = FlowState::Error;
-                    final_summary.error = Some(format!("WebSocket upstream error: {e}"));
                 }
             }
-
+            final_summary.state = FlowState::Completed;
             final_summary.req_bytes = c2s_bytes;
             final_summary.res_bytes = s2c_bytes;
             final_summary.duration_ms = Some(round2(t0.elapsed().as_secs_f64() * 1000.0));
@@ -1344,7 +1506,7 @@ impl ProxyEngine {
                     ..Default::default()
                 },
                 req_headers,
-                res_headers: vec![HeaderEntry::new("Upgrade", "websocket")],
+                res_headers: upstream_res_headers,
                 req_body_text: None,
                 req_body_b64: None,
                 req_body_size: c2s_bytes,
@@ -1366,11 +1528,15 @@ impl ProxyEngine {
             });
         });
 
-        Response::builder()
+        let mut resp_builder = Response::builder()
             .status(StatusCode::SWITCHING_PROTOCOLS)
             .header("Upgrade", "websocket")
             .header("Connection", "Upgrade")
-            .header("Sec-WebSocket-Accept", accept_key)
+            .header("Sec-WebSocket-Accept", accept_key);
+        if let Some(proto) = negotiated_proto {
+            resp_builder = resp_builder.header("Sec-WebSocket-Protocol", proto);
+        }
+        resp_builder
             .body(full_body(Bytes::new()))
             .expect("valid 101 WS response")
     }
@@ -1383,7 +1549,11 @@ impl ProxyEngine {
     ) -> Result<FlowSummary, ProxyError> {
         let orig = self
             .store
-            .get_flow_detail(flow_id, &RedactionConfig { enabled: false }, DEFAULT_PREVIEW_LIMIT)?
+            .get_flow_detail(
+                flow_id,
+                &RedactionConfig { enabled: false },
+                DEFAULT_PREVIEW_LIMIT,
+            )?
             .ok_or_else(|| ProxyError::Replay(format!("flow {flow_id} not found")))?;
 
         let raw_req_body = self
@@ -1457,8 +1627,15 @@ impl ProxyEngine {
             None => parsed.path().to_string(),
         };
 
-        let req = build_upstream_request(&method, &host, port, &path_and_query, &headers, body_bytes.clone())
-            .map_err(ProxyError::Replay)?;
+        let req = build_upstream_request(
+            &method,
+            &host,
+            port,
+            &path_and_query,
+            &headers,
+            body_bytes.clone(),
+        )
+        .map_err(ProxyError::Replay)?;
 
         let started_at_ms = Utc::now().timestamp_millis();
         let t0 = Instant::now();
@@ -1490,9 +1667,23 @@ impl ProxyEngine {
             DEFAULT_PREVIEW_LIMIT,
         );
 
-        let proto = detect_protocol(&host, &path_and_query, ver, &headers, &res_headers, req_text.as_deref());
-        let llm = parse_llm_turn(&host, &path_and_query, req_text.as_deref(), res_text.as_deref(), None, Some(total_ms))
-            .map(|t| t.summary);
+        let proto = detect_protocol(
+            &host,
+            &path_and_query,
+            ver,
+            &headers,
+            &res_headers,
+            req_text.as_deref(),
+        );
+        let llm = parse_llm_turn(
+            &host,
+            &path_and_query,
+            req_text.as_deref(),
+            res_text.as_deref(),
+            None,
+            Some(total_ms),
+        )
+        .map(|t| t.summary);
         let graphql_op = extract_graphql_op_label(&path_and_query, req_text.as_deref());
 
         let new_id = FlowDetail::new_id();
@@ -1566,9 +1757,18 @@ impl ProxyEngine {
         Ok(summary)
     }
 
-    fn apply_header_rewrites(&self, url: &str, target: RewriteTarget, headers: &mut Vec<HeaderEntry>) {
+    fn apply_header_rewrites(
+        &self,
+        url: &str,
+        target: RewriteTarget,
+        headers: &mut Vec<HeaderEntry>,
+    ) {
         let rules = self.rules.read();
-        for r in rules.rewrites.iter().filter(|r| r.target == target && r.matches(url)) {
+        for r in rules
+            .rewrites
+            .iter()
+            .filter(|r| r.target == target && r.matches(url))
+        {
             headers.retain(|h| !h.name.eq_ignore_ascii_case(&r.key_or_pattern));
             if let Some(val) = &r.value {
                 headers.push(HeaderEntry::new(r.key_or_pattern.clone(), val.clone()));
@@ -1576,7 +1776,12 @@ impl ProxyEngine {
         }
     }
 
-    fn apply_body_rewrites(&self, url: &str, raw: &[u8], encoding: Option<&str>) -> Option<Vec<u8>> {
+    fn apply_body_rewrites(
+        &self,
+        url: &str,
+        raw: &[u8],
+        encoding: Option<&str>,
+    ) -> Option<Vec<u8>> {
         let rules = self.rules.read();
         let matching: Vec<_> = rules
             .rewrites
@@ -1590,6 +1795,9 @@ impl ProxyEngine {
         let mut text = String::from_utf8(decoded).ok()?;
         let mut changed = false;
         for r in matching {
+            if r.key_or_pattern.is_empty() {
+                continue;
+            }
             let replacement = r.value.as_deref().unwrap_or("");
             if text.contains(&r.key_or_pattern) {
                 text = text.replace(&r.key_or_pattern, replacement);
@@ -1614,9 +1822,10 @@ impl ProxyEngine {
                 && let Some(h) = parsed.host_str()
             {
                 let sc = parsed.scheme().to_string();
-                let pt = parsed
-                    .port_or_known_default()
-                    .unwrap_or(if sc == "https" { 443 } else { 80 });
+                let pt =
+                    parsed
+                        .port_or_known_default()
+                        .unwrap_or(if sc == "https" { 443 } else { 80 });
                 let pq = match parsed.query() {
                     Some(q) => format!("{}?{q}", parsed.path()),
                     None => parsed.path().to_string(),
@@ -1651,18 +1860,39 @@ impl ProxyEngine {
     }
 
     async fn wait_breakpoint(&self, flow_id: &str, phase: BreakpointPhase) -> BreakpointResolution {
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         self.paused.lock().insert(flow_id.to_string(), tx);
         let _ = self.events.send(ProxyEvent::FlowPaused {
             id: flow_id.to_string(),
             phase,
         });
-        // Auto-continue after 10 minutes so no connection leaks forever.
-        match tokio::time::timeout(Duration::from_secs(600), rx).await {
-            Ok(Ok(res)) => res,
-            _ => {
-                self.paused.lock().remove(flow_id);
-                BreakpointResolution::Continue
+        let mailbox_path = self
+            .store
+            .data_dir()
+            .join("bp_resolve")
+            .join(format!("{flow_id}.json"));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+        let mut poll = tokio::time::interval(Duration::from_millis(150));
+        loop {
+            tokio::select! {
+                res = &mut rx => {
+                    let _ = std::fs::remove_file(&mailbox_path);
+                    return res.unwrap_or(BreakpointResolution::Continue);
+                }
+                _ = poll.tick() => {
+                    if let Ok(raw) = std::fs::read_to_string(&mailbox_path) {
+                        let _ = std::fs::remove_file(&mailbox_path);
+                        self.paused.lock().remove(flow_id);
+                        if let Ok(resolved) = serde_json::from_str::<BreakpointResolution>(&raw) {
+                            return resolved;
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    self.paused.lock().remove(flow_id);
+                    let _ = std::fs::remove_file(&mailbox_path);
+                    return BreakpointResolution::Continue;
+                }
             }
         }
     }
@@ -1702,12 +1932,12 @@ fn resolve_target(
         return Ok((scheme, host, port, pq));
     }
 
-    if let Some(host_hdr) = req.headers().get(http::header::HOST).and_then(|v| v.to_str().ok()) {
-        let (host, port) = if let Some((h, p)) = host_hdr.rsplit_once(':') {
-            (h.to_string(), p.parse().unwrap_or(80))
-        } else {
-            (host_hdr.to_string(), 80)
-        };
+    if let Some(host_hdr) = req
+        .headers()
+        .get(http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+    {
+        let (host, port) = parse_host_port(host_hdr, 80);
         let pq = uri
             .path_and_query()
             .map(|p| p.as_str().to_string())
@@ -1716,6 +1946,26 @@ fn resolve_target(
     }
 
     Err("Request missing host authority".into())
+}
+
+fn parse_host_port(authority: &str, default_port: u16) -> (String, u16) {
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let host = format!("[{}]", &rest[..end]);
+            let port = rest[end + 1..]
+                .strip_prefix(':')
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(default_port);
+            return (host, port);
+        }
+        return (authority.to_string(), default_port);
+    }
+    if let Some((h, p)) = authority.rsplit_once(':')
+        && let Ok(port) = p.parse::<u16>()
+    {
+        return (h.to_string(), port);
+    }
+    (authority.to_string(), default_port)
 }
 
 fn build_url(scheme: &str, host: &str, port: u16, path_and_query: &str) -> String {
@@ -1745,7 +1995,11 @@ fn build_upstream_request(
         let lower = h.name.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "proxy-connection" | "proxy-authorization" | "keep-alive" | "content-length" | "transfer-encoding"
+            "proxy-connection"
+                | "proxy-authorization"
+                | "keep-alive"
+                | "content-length"
+                | "transfer-encoding"
         ) {
             continue;
         }
@@ -1789,9 +2043,9 @@ fn build_response(status: u16, headers: &[HeaderEntry], body: DynBody) -> Respon
             builder = builder.header(name, val);
         }
     }
-    builder
-        .body(body)
-        .unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "response build error"))
+    builder.body(body).unwrap_or_else(|_| {
+        text_response(StatusCode::INTERNAL_SERVER_ERROR, "response build error")
+    })
 }
 
 fn full_body(bytes: Bytes) -> DynBody {
@@ -2157,17 +2411,13 @@ mod tests {
 
         // 3) Perform real HTTP CONNECT + TLS handshake trusting Rustbat's MITM CA
         let mut sock = TcpStream::connect(handle.local_addr).await.unwrap();
-        sock.write_all(
-            format!("CONNECT {up_addr} HTTP/1.1\r\nHost: {up_addr}\r\n\r\n").as_bytes(),
-        )
-        .await
-        .unwrap();
+        sock.write_all(format!("CONNECT {up_addr} HTTP/1.1\r\nHost: {up_addr}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
         let mut hdr = [0u8; 256];
         let n = sock.read(&mut hdr).await.unwrap();
         assert!(
-            std::str::from_utf8(&hdr[..n])
-                .unwrap()
-                .contains("200"),
+            std::str::from_utf8(&hdr[..n]).unwrap().contains("200"),
             "CONNECT failed"
         );
 

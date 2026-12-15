@@ -28,8 +28,8 @@ pub fn decode_grpc_frames(raw: &[u8], grpc_encoding: Option<&str>) -> Vec<GrpcFr
 
     while pos + 5 <= raw.len() {
         let compressed = raw[pos] != 0;
-        let len = u32::from_be_bytes([raw[pos + 1], raw[pos + 2], raw[pos + 3], raw[pos + 4]])
-            as usize;
+        let len =
+            u32::from_be_bytes([raw[pos + 1], raw[pos + 2], raw[pos + 3], raw[pos + 4]]) as usize;
         pos += 5;
         if pos + len > raw.len() {
             break;
@@ -38,7 +38,8 @@ pub fn decode_grpc_frames(raw: &[u8], grpc_encoding: Option<&str>) -> Vec<GrpcFr
         pos += len;
 
         let payload = if compressed {
-            decompress_body(slice, grpc_encoding.or(Some("gzip"))).unwrap_or_else(|_| slice.to_vec())
+            decompress_body(slice, grpc_encoding.or(Some("gzip")))
+                .unwrap_or_else(|_| slice.to_vec())
         } else {
             slice.to_vec()
         };

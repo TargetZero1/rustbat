@@ -221,7 +221,9 @@ mod tests {
 
     #[test]
     fn parses_compound_query() {
-        let q = parse_query(r#"proto:llm status:>=400 host:api.anthropic.com dur:>1.5s body:"tool_use""#);
+        let q = parse_query(
+            r#"proto:llm status:>=400 host:api.anthropic.com dur:>1.5s body:"tool_use""#,
+        );
         assert_eq!(q.protocol, Some(Protocol::Llm));
         assert_eq!(q.status_min, Some(400));
         assert_eq!(q.host.as_deref(), Some("api.anthropic.com"));

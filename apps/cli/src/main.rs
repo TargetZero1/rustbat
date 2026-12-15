@@ -347,13 +347,11 @@ async fn run(cli: Cli) -> Result<()> {
             let store = FlowStore::open(&data_dir)?;
             let output_text = match format {
                 ExportKind::Har => {
-                    let cfg = RedactionConfig {
-                        enabled: !include_secrets,
-                    };
+                    let raw_cfg = RedactionConfig { enabled: false };
                     let summaries = store.list_flows(None, None, 200, 0)?;
                     let mut details = Vec::new();
                     for s in summaries {
-                        if let Ok(Some(d)) = store.get_flow_detail(&s.id, &cfg, 256 * 1024) {
+                        if let Ok(Some(d)) = store.get_flow_detail(&s.id, &raw_cfg, 256 * 1024) {
                             details.push(d);
                         }
                     }
@@ -362,7 +360,11 @@ async fn run(cli: Cli) -> Result<()> {
                 other => {
                     let id = flow_id.context("flow_id is required for snippet export")?;
                     let detail = store
-                        .get_flow_detail(&id, &RedactionConfig { enabled: false }, DEFAULT_PREVIEW_LIMIT)?
+                        .get_flow_detail(
+                            &id,
+                            &RedactionConfig { enabled: false },
+                            DEFAULT_PREVIEW_LIMIT,
+                        )?
                         .with_context(|| format!("flow {id} not found"))?;
                     let fmt = match other {
                         ExportKind::Curl => SnippetFormat::Curl,
@@ -681,5 +683,9 @@ fn record_mcp_flow(
         grpc_message: None,
         notes: Some("Captured via `rustbat mcp-wrap` stdio proxy".into()),
     };
-    let _ = store.upsert_flow(&detail, Some(req_body.as_bytes()), Some(res_body.as_bytes()));
+    let _ = store.upsert_flow(
+        &detail,
+        Some(req_body.as_bytes()),
+        Some(res_body.as_bytes()),
+    );
 }

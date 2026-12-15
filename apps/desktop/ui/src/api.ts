@@ -67,9 +67,12 @@ export async function getFlowDetail(
   return invoke("cmd_get_flow_detail", { flowId, includeSecrets });
 }
 
-export async function getAiInspection(flowId: string): Promise<AiInspection | null> {
+export async function getAiInspection(
+  flowId: string,
+  includeSecrets = false
+): Promise<AiInspection | null> {
   if (!isTauri() && window.__RUSTBAT_MOCK__) return window.__RUSTBAT_MOCK__.ai[flowId] ?? null;
-  return invoke("cmd_get_ai_inspection", { flowId });
+  return invoke("cmd_get_ai_inspection", { flowId, includeSecrets });
 }
 
 export async function getStreamFrames(flowId: string): Promise<StreamFrame[]> {
@@ -152,9 +155,12 @@ export async function sendCustomRequest(args: {
   return invoke("cmd_send_custom_request", args);
 }
 
-export async function getGraphQl(flowId: string): Promise<GraphQlView | null> {
+export async function getGraphQl(
+  flowId: string,
+  includeSecrets = false
+): Promise<GraphQlView | null> {
   if (!isTauri()) return null;
-  return invoke("cmd_get_graphql", { flowId });
+  return invoke("cmd_get_graphql", { flowId, includeSecrets });
 }
 
 export async function setThrottle(preset: ThrottlePreset): Promise<RuleSet> {

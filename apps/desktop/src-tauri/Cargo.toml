@@ -23,7 +23,6 @@ proxy-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2.13", features = ["tray-icon", "image-png"] }
-tauri-plugin-dialog = "2.9"
 tauri-plugin-single-instance = "2.5"
 tokio.workspace = true
 tracing.workspace = true

@@ -149,6 +149,8 @@ export function App() {
   const [showRules, setShowRules] = useState(false);
   const [showCa, setShowCa] = useState(false);
   const [composerMode, setComposerMode] = useState<"closed" | "new" | "edit">("closed");
+  const [composerSource, setComposerSource] = useState<FlowDetail | null>(null);
+  const [frameTick, setFrameTick] = useState(0);
   const [showPalette, setShowPalette] = useState(false);
   const [showObservatory, setShowObservatory] = useState(false);
   const [toast, setToast] = useState<string>("Ready");
@@ -204,6 +206,8 @@ export function App() {
           next[idx] = s;
           return next;
         });
+      } else if (typ === "stream_frame_added") {
+        setFrameTick((t) => t + 1);
       } else if (typ === "flow_paused") {
         const id = ev.id as string;
         setSelectedId(id);
@@ -219,15 +223,30 @@ export function App() {
     return () => unlisten();
   }, [refreshAll, showToast]);
 
+  // Only re-fetch selected flow detail when the selected flow itself changes state/size/status (not on unrelated traffic).
+  const selectedSummary = useMemo(
+    () => (selectedId ? flows.find((f) => f.id === selectedId) ?? null : null),
+    [flows, selectedId]
+  );
+  const selectedRevisionKey = selectedSummary
+    ? `${selectedSummary.id}:${selectedSummary.state}:${selectedSummary.paused_phase ?? ""}:${selectedSummary.status ?? ""}:${selectedSummary.res_bytes}:${selectedSummary.duration_ms ?? ""}`
+    : selectedId ?? "";
+
   useEffect(() => {
     if (!selectedId) {
       setDetail(null);
       return;
     }
+    let cancelled = false;
     getFlowDetail(selectedId, includeSecrets)
-      .then(setDetail)
+      .then((d) => {
+        if (!cancelled) setDetail(d);
+      })
       .catch(() => {});
-  }, [selectedId, includeSecrets, flows]);
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedId, selectedRevisionKey, includeSecrets]);
 
   useEffect(() => {
     if (!diffPinId) {
@@ -298,12 +317,32 @@ export function App() {
         f.process?.name ?? ""
       } ${f.llm?.model ?? ""} ${f.graphql_op ?? ""}`.toLowerCase();
       return q.split(/\s+/).every((tok) => {
-        if (tok.startsWith("proto:")) return f.protocol === tok.slice(6);
+        if (tok.startsWith("proto:")) {
+          const p = tok.slice(6);
+          const map: Record<string, string> = {
+            h1: "http1",
+            h2: "http2",
+            ws: "websocket",
+            wss: "websocket",
+            gql: "graphql",
+            ai: "llm",
+            tls: "tunnel",
+          };
+          return f.protocol === (map[p] ?? p);
+        }
         if (tok.startsWith("host:")) return f.host.toLowerCase().includes(tok.slice(5));
         if (tok.startsWith("method:")) return f.method.toLowerCase() === tok.slice(7);
         if (tok.startsWith("proc:"))
           return (f.process?.name ?? "").toLowerCase().includes(tok.slice(5));
+        if (tok === "is:error") return Boolean(f.error) || (f.status != null && f.status >= 400);
+        if (tok.startsWith("dur:>")) return (f.duration_ms ?? 0) > Number(tok.slice(5));
+        if (tok.startsWith("dur:<")) return (f.duration_ms ?? 0) < Number(tok.slice(5));
         if (tok.startsWith("status:>=")) return (f.status ?? 0) >= Number(tok.slice(9));
+        if (tok.startsWith("status:<=")) return (f.status ?? 0) <= Number(tok.slice(9));
+        if (/^status:[1-5]xx$/.test(tok)) {
+          const base = Number(tok[7]) * 100;
+          return f.status != null && f.status >= base && f.status < base + 100;
+        }
         if (tok.startsWith("status:")) return String(f.status ?? "") === tok.slice(7);
         return hay.includes(tok);
       });
@@ -358,25 +397,47 @@ export function App() {
     [rules, showToast]
   );
 
+  const openEditComposer = useCallback(
+    async (id: string) => {
+      try {
+        // Always load unredacted request headers & body so Edit & Replay never sends [REDACTED ...] upstream.
+        const raw = await getFlowDetail(id, true);
+        if (!raw) {
+          showToast("Flow not found");
+          return;
+        }
+        setComposerSource(raw);
+        setComposerMode("edit");
+      } catch (e) {
+        showToast(`Failed to open composer: ${String(e)}`);
+      }
+    },
+    [showToast]
+  );
+
   const handleAddBreakpoint = useCallback(
     async (host: string, path: string, method: string) => {
-      const next: RuleSet = {
-        ...rules,
-        breakpoints: [
-          ...rules.breakpoints,
-          {
-            id: crypto.randomUUID(),
-            enabled: true,
-            host_glob: host,
-            path_glob: path,
-            method,
-            phase: "both",
-          },
-        ],
-      };
-      await saveRules(next);
-      setRules(next);
-      showToast(`Breakpoint added: ${method} ${host}${path}`);
+      try {
+        const next: RuleSet = {
+          ...rules,
+          breakpoints: [
+            ...rules.breakpoints,
+            {
+              id: crypto.randomUUID(),
+              enabled: true,
+              host_glob: host,
+              path_glob: path,
+              method,
+              phase: "both",
+            },
+          ],
+        };
+        await saveRules(next);
+        setRules(next);
+        showToast(`Breakpoint added: ${method} ${host}${path}`);
+      } catch (e) {
+        showToast(`Breakpoint save failed: ${String(e)}`);
+      }
     },
     [rules, showToast]
   );
@@ -416,7 +477,7 @@ export function App() {
       onReplay: (id) => handleReplayById(id),
       onEditReplay: (id) => {
         setSelectedId(id);
-        setComposerMode("edit");
+        openEditComposer(id);
       },
       onMockFromResponse: (id) => handleMockFromResponse(id),
       onAddBreakpoint: (f) => handleAddBreakpoint(f.host, f.path.split("?")[0] || "*", f.method),
@@ -439,7 +500,14 @@ export function App() {
           })
           .catch((e) => showToast(String(e))),
     }),
-    [handleReplayById, handleMockFromResponse, handleAddBreakpoint, includeSecrets, showToast]
+    [
+      handleReplayById,
+      openEditComposer,
+      handleMockFromResponse,
+      handleAddBreakpoint,
+      includeSecrets,
+      showToast,
+    ]
   );
 
   // Global keyboard shortcuts
@@ -452,6 +520,7 @@ export function App() {
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
         e.preventDefault();
+        setComposerSource(null);
         setComposerMode("new");
         return;
       }
@@ -475,6 +544,12 @@ export function App() {
         if (prev) setSelectedId(prev.id);
       } else if (e.key === "r" && selectedId) {
         handleReplayById(selectedId);
+      } else if (e.key === "b" && selectedSummary) {
+        handleAddBreakpoint(
+          selectedSummary.host,
+          selectedSummary.path.split("?")[0] || "*",
+          selectedSummary.method
+        );
       } else if (e.key === "d" && selectedId) {
         setDiffPinId(selectedId);
         showToast("Pinned flow as Diff baseline");
@@ -487,17 +562,27 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [visibleFlows, selectedId, handleReplayById, includeSecrets, showToast]);
+  }, [
+    visibleFlows,
+    selectedId,
+    selectedSummary,
+    handleReplayById,
+    handleAddBreakpoint,
+    includeSecrets,
+    showToast,
+  ]);
 
   const startRailResize = (e: React.MouseEvent) => {
     e.preventDefault();
     const startX = e.clientX;
     const startW = railWidth;
+    let latestW = startW;
     const onMove = (ev: MouseEvent) => {
-      setRailWidth(Math.max(150, Math.min(340, startW + (ev.clientX - startX))));
+      latestW = Math.max(150, Math.min(340, startW + (ev.clientX - startX)));
+      setRailWidth(latestW);
     };
     const onUp = () => {
-      localStorage.setItem("rustbat.railW", String(railWidth));
+      localStorage.setItem("rustbat.railW", String(latestW));
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
@@ -510,13 +595,13 @@ export function App() {
     if (dock === "bottom") {
       const startY = e.clientY;
       const startH = inspectorHeight;
+      let latestH = startH;
       const onMove = (ev: MouseEvent) => {
-        setInspectorHeight(
-          Math.max(180, Math.min(window.innerHeight - 240, startH + (startY - ev.clientY)))
-        );
+        latestH = Math.max(180, Math.min(window.innerHeight - 240, startH + (startY - ev.clientY)));
+        setInspectorHeight(latestH);
       };
       const onUp = () => {
-        localStorage.setItem("rustbat.inspectorH", String(inspectorHeight));
+        localStorage.setItem("rustbat.inspectorH", String(latestH));
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
       };
@@ -525,13 +610,13 @@ export function App() {
     } else {
       const startX = e.clientX;
       const startW = inspectorWidth;
+      let latestW = startW;
       const onMove = (ev: MouseEvent) => {
-        setInspectorWidth(
-          Math.max(340, Math.min(window.innerWidth - 460, startW + (startX - ev.clientX)))
-        );
+        latestW = Math.max(340, Math.min(window.innerWidth - 460, startW + (startX - ev.clientX)));
+        setInspectorWidth(latestW);
       };
       const onUp = () => {
-        localStorage.setItem("rustbat.inspectorW", String(inspectorWidth));
+        localStorage.setItem("rustbat.inspectorW", String(latestW));
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
       };
@@ -773,12 +858,14 @@ export function App() {
         <button
           className="btn btn-ghost btn-icon"
           onClick={() =>
-            clearFlows().then(() => {
-              setFlows([]);
-              setSelectedId(null);
-              setDetail(null);
-              showToast("Cleared capture buffer");
-            })
+            clearFlows()
+              .then(() => {
+                setFlows([]);
+                setSelectedId(null);
+                setDetail(null);
+                showToast("Cleared capture buffer");
+              })
+              .catch((e) => showToast(`Clear failed: ${String(e)}`))
           }
           title="Clear flows"
         >
@@ -944,7 +1031,7 @@ export function App() {
             includeSecrets={includeSecrets}
             onToggleSecrets={() => setIncludeSecrets((v) => !v)}
             onReplay={() => selectedId && handleReplayById(selectedId)}
-            onOpenComposer={() => setComposerMode("edit")}
+            onOpenComposer={() => selectedId && openEditComposer(selectedId)}
             onMockFromResponse={handleMockFromResponse}
             onPinDiff={(id) => {
               setDiffPinId(id);
@@ -960,6 +1047,7 @@ export function App() {
                 .catch((e) => showToast(String(e)))
             }
             onToast={showToast}
+            frameTick={frameTick}
             height={dock === "bottom" ? inspectorHeight : undefined}
             width={dock === "right" ? inspectorWidth : undefined}
           />
@@ -1019,7 +1107,7 @@ export function App() {
 
       {composerMode !== "closed" && (
         <ComposerModal
-          source={composerMode === "edit" ? detail : null}
+          source={composerMode === "edit" ? composerSource : null}
           onSend={async (args) => {
             const res = args.flowId
               ? await replayFlow({
@@ -1033,12 +1121,15 @@ export function App() {
                   method: args.method,
                   url: args.url,
                   headers: args.headers,
-                  body: args.body,
+                  body: args.body ?? "",
                 });
             setSelectedId(res.id);
             showToast(`Sent -> ${res.status ?? "ERR"} (${res.duration_ms ?? 0} ms)`);
           }}
-          onClose={() => setComposerMode("closed")}
+          onClose={() => {
+            setComposerMode("closed");
+            setComposerSource(null);
+          }}
         />
       )}
 

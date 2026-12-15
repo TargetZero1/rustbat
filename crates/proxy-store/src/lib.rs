@@ -4,7 +4,7 @@ use parking_lot::Mutex;
 use proxy_decode::decode_body_for_display;
 use proxy_model::{
     FlowDetail, FlowQuery, FlowSummary, HeaderEntry, RedactionConfig, RuleSet, StreamFrame,
-    parse_query, redact_headers, redact_text,
+    parse_query, redact_headers, redact_text, redact_url,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -171,6 +171,41 @@ impl FlowStore {
         self.seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    pub fn data_dir(&self) -> PathBuf {
+        self.rules_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    pub fn resolve_flow_id(&self, id_or_prefix: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock();
+        Self::resolve_id_locked(&conn, id_or_prefix)
+    }
+
+    pub fn list_paused_flow_ids(&self) -> Vec<String> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) =
+            conn.prepare("SELECT id, summary_json FROM flows ORDER BY seq DESC LIMIT 200")
+        else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok)
+            .filter_map(|(id, json)| {
+                let s = serde_json::from_str::<FlowSummary>(&json).ok()?;
+                (s.state == proxy_model::FlowState::Paused).then_some(id)
+            })
+            .collect()
+    }
+
+    pub fn rules_mtime(&self) -> Option<std::time::SystemTime> {
+        std::fs::metadata(&self.rules_path).ok()?.modified().ok()
+    }
+
     pub fn load_rules(&self) -> RuleSet {
         if let Ok(raw) = std::fs::read_to_string(&self.rules_path)
             && let Ok(rules) = serde_json::from_str::<RuleSet>(&raw)
@@ -285,7 +320,10 @@ impl FlowStore {
             ],
         )?;
 
-        tx.execute("DELETE FROM flows_fts WHERE id = ?1", params![detail.summary.id])?;
+        tx.execute(
+            "DELETE FROM flows_fts WHERE id = ?1",
+            params![detail.summary.id],
+        )?;
         tx.execute(
             "INSERT INTO flows_fts (id, url, req_headers, res_headers, req_text, res_text) VALUES (?1,?2,?3,?4,?5,?6)",
             params![
@@ -301,7 +339,11 @@ impl FlowStore {
         Ok(())
     }
 
-    pub fn append_stream_frame(&self, flow_id: &str, frame: &StreamFrame) -> Result<(), StoreError> {
+    pub fn append_stream_frame(
+        &self,
+        flow_id: &str,
+        frame: &StreamFrame,
+    ) -> Result<(), StoreError> {
         let json = serde_json::to_string(frame)?;
         let dir = format!("{:?}", frame.direction);
         let conn = self.conn.lock();
@@ -319,11 +361,14 @@ impl FlowStore {
         limit: usize,
     ) -> Result<Vec<StreamFrame>, StoreError> {
         let conn = self.conn.lock();
+        let Some(resolved_id) = Self::resolve_id_locked(&conn, flow_id)? else {
+            return Ok(Vec::new());
+        };
         let mut stmt = conn.prepare(
             "SELECT frame_json FROM stream_frames WHERE flow_id = ?1 ORDER BY frame_index ASC LIMIT ?2 OFFSET ?3",
         )?;
         let rows = stmt
-            .query_map(params![flow_id, limit as i64, offset as i64], |r| {
+            .query_map(params![resolved_id, limit as i64, offset as i64], |r| {
                 r.get::<_, String>(0)
             })?
             .filter_map(Result::ok)
@@ -405,6 +450,37 @@ impl FlowStore {
         Ok(hits)
     }
 
+    /// Resolve an exact flow ID or a unique prefix (e.g. 8-char ID printed by `rustbat list`).
+    fn resolve_id_locked(
+        conn: &Connection,
+        id_or_prefix: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let exact: Option<String> = conn
+            .query_row(
+                "SELECT id FROM flows WHERE id = ?1",
+                params![id_or_prefix],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exact.is_some() {
+            return Ok(exact);
+        }
+        if id_or_prefix.len() < 4 {
+            return Ok(None);
+        }
+        let pattern = format!("{id_or_prefix}%");
+        let mut stmt = conn.prepare("SELECT id FROM flows WHERE id LIKE ?1 LIMIT 2")?;
+        let matches: Vec<String> = stmt
+            .query_map(params![pattern], |r| r.get(0))?
+            .filter_map(Result::ok)
+            .collect();
+        if matches.len() == 1 {
+            Ok(matches.into_iter().next())
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn get_flow_detail(
         &self,
         id: &str,
@@ -412,12 +488,15 @@ impl FlowStore {
         preview_limit: usize,
     ) -> Result<Option<FlowDetail>, StoreError> {
         let conn = self.conn.lock();
+        let Some(resolved_id) = Self::resolve_id_locked(&conn, id)? else {
+            return Ok(None);
+        };
         let row = conn
             .query_row(
                 r#"SELECT detail_json, req_sha256, res_sha256, req_inline, res_inline,
                           req_encoding, res_encoding, req_content_type, res_content_type
                    FROM flows WHERE id = ?1"#,
-                params![id],
+                params![resolved_id],
                 |r| {
                     Ok(FlowDetailRow {
                         detail_json: r.get(0)?,
@@ -452,12 +531,8 @@ impl FlowStore {
 
         let mut detail: FlowDetail = serde_json::from_str(&detail_json)?;
         if let Some(raw) = self.load_blob(req_sha.as_deref(), req_inline.as_deref())? {
-            let (text, b64, trunc) = decode_body_for_display(
-                &raw,
-                req_enc.as_deref(),
-                req_ct.as_deref(),
-                preview_limit,
-            );
+            let (text, b64, trunc) =
+                decode_body_for_display(&raw, req_enc.as_deref(), req_ct.as_deref(), preview_limit);
             detail.req_body_text = text.map(|t| redact_text(&t, redaction));
             detail.req_body_b64 = b64;
             detail.req_body_truncated = trunc;
@@ -466,12 +541,8 @@ impl FlowStore {
         }
 
         if let Some(raw) = self.load_blob(res_sha.as_deref(), res_inline.as_deref())? {
-            let (text, b64, trunc) = decode_body_for_display(
-                &raw,
-                res_enc.as_deref(),
-                res_ct.as_deref(),
-                preview_limit,
-            );
+            let (text, b64, trunc) =
+                decode_body_for_display(&raw, res_enc.as_deref(), res_ct.as_deref(), preview_limit);
             detail.res_body_text = text.map(|t| redact_text(&t, redaction));
             detail.res_body_b64 = b64;
             detail.res_body_truncated = trunc;
@@ -479,6 +550,7 @@ impl FlowStore {
             detail.res_body_text = Some(redact_text(&t, redaction));
         }
 
+        detail.summary.url = redact_url(&detail.summary.url, redaction);
         detail.req_headers = redact_headers(&detail.req_headers, redaction);
         detail.res_headers = redact_headers(&detail.res_headers, redaction);
         Ok(Some(detail))
@@ -487,6 +559,9 @@ impl FlowStore {
     /// Retrieve raw decoded bytes for a request or response (used for slicing, Protobuf decoding, or internal replay).
     pub fn get_raw_body(&self, id: &str, side: &str) -> RawBodyResult {
         let conn = self.conn.lock();
+        let Some(resolved_id) = Self::resolve_id_locked(&conn, id)? else {
+            return Ok(None);
+        };
         let (col_sha, col_inline, col_enc) = if side.eq_ignore_ascii_case("request") {
             ("req_sha256", "req_inline", "req_encoding")
         } else {
@@ -494,7 +569,7 @@ impl FlowStore {
         };
         let sql = format!("SELECT {col_sha}, {col_inline}, {col_enc} FROM flows WHERE id = ?1");
         let row = conn
-            .query_row(&sql, params![id], |r| {
+            .query_row(&sql, params![resolved_id], |r| {
                 Ok(RawBodyRow {
                     sha: r.get(0)?,
                     inline: r.get(1)?,
@@ -623,7 +698,10 @@ mod tests {
             },
             http_version: "HTTP/2".into(),
             timing: TimingBreakdown::default(),
-            req_headers: vec![HeaderEntry::new("Authorization", "Bearer sk-ant-secret123456")],
+            req_headers: vec![HeaderEntry::new(
+                "Authorization",
+                "Bearer sk-ant-secret123456",
+            )],
             res_headers: vec![HeaderEntry::new("content-type", "application/json")],
             req_body_text: Some(r#"{"prompt":"rustbat fts needle"}"#.into()),
             req_body_b64: None,
@@ -642,7 +720,11 @@ mod tests {
         };
 
         store
-            .upsert_flow(&detail, Some(br#"{"prompt":"rustbat fts needle"}"#), Some(big_body.as_bytes()))
+            .upsert_flow(
+                &detail,
+                Some(br#"{"prompt":"rustbat fts needle"}"#),
+                Some(big_body.as_bytes()),
+            )
             .unwrap();
 
         let hits = store.search_flows("needle", 10).unwrap();

@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 base64.workspace = true
 brotli.workspace = true
+chrono.workspace = true
 flate2.workspace = true
 hex.workspace = true
 proxy-model.workspace = true
@@ -15,4 +16,5 @@ serde.workspace = true
 serde_json.workspace = true
 similar.workspace = true
 thiserror.workspace = true
+url.workspace = true
 zstd.workspace = true

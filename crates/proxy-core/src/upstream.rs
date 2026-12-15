@@ -112,11 +112,7 @@ impl UpstreamClient {
         req: Request<Full<Bytes>>,
         force_h2: bool,
     ) -> Result<(http::Response<Incoming>, UpstreamTimings, &'static str), UpstreamError> {
-        let pool_key = (
-            scheme.to_ascii_lowercase(),
-            host.to_ascii_lowercase(),
-            port,
-        );
+        let pool_key = (scheme.to_ascii_lowercase(), host.to_ascii_lowercase(), port);
 
         // Fast path: reuse an active multiplexed HTTP/2 connection if healthy.
         let pooled = {
@@ -180,12 +176,11 @@ impl UpstreamClient {
 
         if scheme.eq_ignore_ascii_case("https") {
             let t_tls = Instant::now();
-            let server_name = ServerName::try_from(host.to_string()).map_err(|e| {
-                UpstreamError::Tls {
+            let server_name =
+                ServerName::try_from(host.to_string()).map_err(|e| UpstreamError::Tls {
                     host: host.to_string(),
                     message: e.to_string(),
-                }
-            })?;
+                })?;
             let connector = TlsConnector::from(Arc::clone(&self.tls_h1_h2));
             let tls_stream =
                 connector

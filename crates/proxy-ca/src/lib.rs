@@ -57,13 +57,7 @@ impl CertificateAuthority {
             let ca_der = pem_to_der(&ca_pem, &cert_path.display().to_string())?;
             let params = CertificateParams::from_ca_cert_pem(&ca_pem)?;
             let ca_cert_for_signing = params.self_signed(&ca_key)?;
-            return Self::from_parts(
-                ca_cert_for_signing,
-                ca_key,
-                ca_der,
-                ca_pem,
-                Some(cert_path),
-            );
+            return Self::from_parts(ca_cert_for_signing, ca_key, ca_der, ca_pem, Some(cert_path));
         }
 
         let (ca_cert, ca_key) = generate_root_ca()?;
@@ -156,7 +150,9 @@ impl CertificateAuthority {
     fn mint_leaf(&self, host: &str) -> Result<Arc<CertifiedKey>, CaError> {
         let mut params = CertificateParams::default();
         params.distinguished_name.push(DnType::CommonName, host);
-        params.distinguished_name.push(DnType::OrganizationName, "Rustbat Local MITM");
+        params
+            .distinguished_name
+            .push(DnType::OrganizationName, "Rustbat Local MITM");
         params.not_before = date_time_ymd(2025, 1, 1);
         params.not_after = date_time_ymd(2030, 12, 31);
         params.is_ca = IsCa::NoCa;
@@ -175,7 +171,8 @@ impl CertificateAuthority {
             params.subject_alt_names.push(SanType::DnsName(dns));
         }
 
-        let leaf_cert = params.signed_by(&self.leaf_key, &self.ca_cert_for_signing, &self.ca_key)?;
+        let leaf_cert =
+            params.signed_by(&self.leaf_key, &self.ca_cert_for_signing, &self.ca_key)?;
         let leaf_der = leaf_cert.der().clone().into_owned();
         let signing_key = any_supported_type(&PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             self.leaf_key_der.clone(),
@@ -198,9 +195,9 @@ impl CertificateAuthority {
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut cfg = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_cert_resolver(resolver);
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_cert_resolver(resolver);
 
         cfg.alpn_protocols = if enable_h2 {
             vec![b"h2".to_vec(), b"http/1.1".to_vec()]
