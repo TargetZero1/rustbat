@@ -4,10 +4,10 @@
 
 <p align="center">
   <a href="https://github.com/TargetZero1/rustbat/releases/latest"><img src="https://img.shields.io/github/v/release/TargetZero1/rustbat?style=flat-square&color=10B981&label=release" alt="Latest Release" /></a>
-  <a href="https://github.com/TargetZero1/rustbat/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/TargetZero1/rustbat/ci.yml?style=flat-square&label=CI" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22D3EE?style=flat-square" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/Rust-2024%20Edition-F59E0B?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/installer-3.58%20MB-0E7490?style=flat-square" alt="Installer Size" />
+  <img src="https://img.shields.io/badge/zero--driver-100%25%20offline-10B981?style=flat-square" alt="Zero Driver Offline" />
 </p>
 
 <p align="center">
