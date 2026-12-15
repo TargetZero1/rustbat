@@ -39,7 +39,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 rustls-pki-types = "1.11"
 webpki-roots = "0.26"
 rcgen = { version = "0.13", features = ["pem", "ring", "x509-parser"] }
-x509-parser = "0.17"
+x509-parser = "0.18"
 moka = { version = "0.12", features = ["sync"] }
 
 # Compression & encoding
