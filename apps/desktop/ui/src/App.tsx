@@ -1058,7 +1058,7 @@ export function App() {
       <footer className="statusbar">
         <span>{toast}</span>
         <span className="mono">
-          Rustbat 0.1.0 · Ctrl+K Palette · Ctrl+N Compose · j/k Navigate · Right-click Row Actions
+          Rustbat 1.0.0 · Ctrl+K Palette · Ctrl+N Compose · j/k Navigate · Right-click Row Actions
         </span>
       </footer>
 

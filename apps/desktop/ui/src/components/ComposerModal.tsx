@@ -24,7 +24,7 @@ export function ComposerModal({ source, onSend, onClose }: ComposerModalProps) {
           .filter((h) => !["host", "content-length"].includes(h.name.toLowerCase()))
           .map((h) => `${h.name}: ${h.value}`)
           .join("\n")
-      : "Accept: application/json\nUser-Agent: Rustbat/0.1"
+      : "Accept: application/json\nUser-Agent: Rustbat/1.0"
   );
   const [body, setBody] = useState(source?.req_body_text ?? "");
   const [bodyTouched, setBodyTouched] = useState(false);

@@ -2436,7 +2436,7 @@ dependencies = [
 
 [[package]]
 name = "net-win32"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "dirs 6.0.0",
  "proxy-model",
@@ -3009,7 +3009,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-ca"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "dirs 6.0.0",
  "hex",
@@ -3024,7 +3024,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3058,7 +3058,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-decode"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "brotli 7.0.0",
@@ -3076,7 +3076,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-model"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "glob-match",
@@ -3091,7 +3091,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-store"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "dirs 6.0.0",
  "hex",
@@ -3304,7 +3304,7 @@ dependencies = [
 
 [[package]]
 name = "rustbat-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3325,7 +3325,7 @@ dependencies = [
 
 [[package]]
 name = "rustbat-desktop"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "net-win32",
  "parking_lot",
